@@ -39,6 +39,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CommitIncrement;
 import org.apache.paimon.utils.ExecutorThreadFactory;
+import org.apache.paimon.utils.IoWaitObserver;
 import org.apache.paimon.utils.MemoryDiagnostics;
 import org.apache.paimon.utils.RecordWriter;
 import org.apache.paimon.utils.SnapshotManager;
@@ -51,11 +52,14 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -75,6 +79,9 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     private static final Logger MEMORY_LOG = LoggerFactory.getLogger(MemoryDiagnostics.class);
 
     private final int writerNumberMax;
+    private final int prepareCommitParallelism;
+    @Nullable private ExecutorService prepareCommitExecutor;
+    private IoWaitObserver ioWaitObserver = IoWaitObserver.NOOP;
     @Nullable private final DynamicBucketIndexMaintainer.Factory dbMaintainerFactory;
     @Nullable private final BucketedDvMaintainer.Factory dvMaintainerFactory;
     private final int numBuckets;
@@ -117,7 +124,14 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
         this.writers = new HashMap<>();
         this.tableName = tableName;
         this.writerNumberMax = options.writeMaxWritersToSpill();
+        this.prepareCommitParallelism = Math.max(1, options.writePrepareCommitParallelism());
         this.legacyPartitionName = options.legacyPartitionName();
+    }
+
+    @Override
+    public FileStoreWrite<T> withIoWaitObserver(IoWaitObserver ioWaitObserver) {
+        this.ioWaitObserver = ioWaitObserver;
+        return this;
     }
 
     @Override
@@ -213,6 +227,34 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
 
         List<CommitMessage> result = new ArrayList<>();
 
+        Map<WriterContainer<T>, PendingWriterCommit> pendingCommits =
+                prepareCommitParallelism > 1 ? beginAllPrepareCommits(waitCompaction) : null;
+        try {
+            collectCommitMessages(
+                    waitCompaction, commitIdentifier, writerCleanChecker, pendingCommits, result);
+            // Safety net: every started writer must have been finished above. If one was missed
+            // its files would be written but never committed, so fail instead of dropping them.
+            if (pendingCommits != null && !pendingCommits.isEmpty()) {
+                throw new IllegalStateException(
+                        pendingCommits.size()
+                                + " writers started preparing their commit but were never finished.");
+            }
+        } catch (Throwable t) {
+            if (pendingCommits != null) {
+                finishRemainingQuietly(pendingCommits, t);
+            }
+            throw t;
+        }
+        return result;
+    }
+
+    private void collectCommitMessages(
+            boolean waitCompaction,
+            long commitIdentifier,
+            Function<WriterContainer<T>, Boolean> writerCleanChecker,
+            @Nullable Map<WriterContainer<T>, PendingWriterCommit> pendingCommits,
+            List<CommitMessage> result)
+            throws Exception {
         Iterator<Map.Entry<BinaryRow, Map<Integer, WriterContainer<T>>>> partIter =
                 writers.entrySet().iterator();
         while (partIter.hasNext()) {
@@ -226,8 +268,23 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                 WriterContainer<T> writerContainer = entry.getValue();
 
                 long prepareCommitStartNanos = System.nanoTime();
-                CommitIncrement increment = writerContainer.writer.prepareCommit(waitCompaction);
-                long prepareCommitNanos = elapsedNanos(prepareCommitStartNanos);
+                PendingWriterCommit pendingCommit =
+                        pendingCommits == null ? null : pendingCommits.get(writerContainer);
+                CommitIncrement increment;
+                long prepareCommitNanos;
+                if (pendingCommit == null) {
+                    increment =
+                            writerContainer
+                                    .writer
+                                    .beginPrepareCommit(waitCompaction, null, ioWaitObserver)
+                                    .finish();
+                    prepareCommitNanos = elapsedNanos(prepareCommitStartNanos);
+                } else {
+                    pendingCommits.remove(writerContainer);
+                    increment = pendingCommit.commit.finish();
+                    prepareCommitNanos =
+                            pendingCommit.beginNanos + elapsedNanos(prepareCommitStartNanos);
+                }
                 writerContainer.recordPrepareCommit(prepareCommitNanos);
                 DataIncrement newFilesIncrement = increment.newFilesIncrement();
                 CompactIncrement compactIncrement = increment.compactIncrement();
@@ -290,8 +347,110 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                 partIter.remove();
             }
         }
+    }
 
-        return result;
+    /**
+     * Step 1 of the parallel commit preparation: go through all writers one by one and start
+     * preparing each. For every writer this encodes its buffered records (on this thread) and then
+     * hands the slow part, closing the data file and waiting for S3, to a small thread pool. While
+     * that wait is running, this thread already moves on to the next writer.
+     *
+     * <p>The pool has {@code prepareCommitParallelism} threads and this thread blocks when all of
+     * them are busy. So at most {@code prepareCommitParallelism + 1} files are open at the same
+     * time, which keeps memory bounded however many buckets there are.
+     *
+     * <p>Nothing is committed here. Step 2 ({@link #collectCommitMessages}) waits for every writer
+     * to finish and builds the commit messages.
+     */
+    private Map<WriterContainer<T>, PendingWriterCommit> beginAllPrepareCommits(
+            boolean waitCompaction) throws Exception {
+        Map<WriterContainer<T>, PendingWriterCommit> pendingCommits = new IdentityHashMap<>();
+        Executor closeExecutor = boundedCloseExecutor();
+        try {
+            for (Map<Integer, WriterContainer<T>> bucketWriters : writers.values()) {
+                for (WriterContainer<T> writerContainer : bucketWriters.values()) {
+                    long beginStartNanos = System.nanoTime();
+                    RecordWriter.PendingCommit commit =
+                            writerContainer.writer.beginPrepareCommit(
+                                    waitCompaction, closeExecutor, ioWaitObserver);
+                    pendingCommits.put(
+                            writerContainer,
+                            new PendingWriterCommit(commit, elapsedNanos(beginStartNanos)));
+                }
+            }
+        } catch (Throwable t) {
+            finishRemainingQuietly(pendingCommits, t);
+            throw t;
+        }
+        return pendingCommits;
+    }
+
+    /**
+     * Called after a failure. Waits until all file closes that are still running have ended, so no
+     * background thread keeps writing to S3 after the failure is reported. Errors found while
+     * waiting are attached to the original error, so none are hidden.
+     *
+     * <p>Files that were written this way are not committed. The checkpoint fails and the job
+     * restarts from the last successful checkpoint and re-reads the input, so no records are lost.
+     * The files are left behind as unreferenced orphan files. They take up space but are never
+     * read, and the {@code remove_orphan_files} procedure can delete them.
+     */
+    private void finishRemainingQuietly(
+            Map<WriterContainer<T>, PendingWriterCommit> pendingCommits, Throwable original) {
+        for (PendingWriterCommit pending : pendingCommits.values()) {
+            try {
+                pending.commit.finish();
+            } catch (Throwable t) {
+                original.addSuppressed(t);
+            }
+        }
+        pendingCommits.clear();
+    }
+
+    private Executor boundedCloseExecutor() {
+        if (prepareCommitExecutor == null) {
+            prepareCommitExecutor =
+                    Executors.newFixedThreadPool(
+                            prepareCommitParallelism,
+                            new ExecutorThreadFactory("paimon-prepare-commit-close-" + tableName));
+        }
+        ExecutorService pool = prepareCommitExecutor;
+        // One permit per pool thread. A task is only submitted when a permit is free, otherwise
+        // the caller waits here. This is what limits the number of open files.
+        Semaphore permits = new Semaphore(prepareCommitParallelism);
+        return task -> {
+            if (!permits.tryAcquire()) {
+                ioWaitObserver.waitStarted();
+                try {
+                    permits.acquireUninterruptibly();
+                } finally {
+                    ioWaitObserver.waitEnded();
+                }
+            }
+            try {
+                pool.execute(
+                        () -> {
+                            try {
+                                task.run();
+                            } finally {
+                                permits.release();
+                            }
+                        });
+            } catch (RuntimeException e) {
+                permits.release();
+                throw e;
+            }
+        };
+    }
+
+    private static class PendingWriterCommit {
+        private final RecordWriter.PendingCommit commit;
+        private final long beginNanos;
+
+        private PendingWriterCommit(RecordWriter.PendingCommit commit, long beginNanos) {
+            this.commit = commit;
+            this.beginNanos = beginNanos;
+        }
     }
 
     // This abstract function returns a whole function (instead of just a boolean value),
@@ -338,6 +497,10 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
         writers.clear();
         if (lazyCompactExecutor != null && closeCompactExecutorWhenLeaving) {
             lazyCompactExecutor.shutdownNow();
+        }
+        if (prepareCommitExecutor != null) {
+            prepareCommitExecutor.shutdownNow();
+            prepareCommitExecutor = null;
         }
         if (compactionMetrics != null) {
             compactionMetrics.close();

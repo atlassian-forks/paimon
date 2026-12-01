@@ -253,6 +253,18 @@ public class FlinkConnectorOptions {
                                     + "then does not treat this I/O wait as load. Note that the "
                                     + "CPU time spent in the flush is also counted as idle.");
 
+    public static final ConfigOption<Boolean> SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY =
+            ConfigOptions.key("sink.report-io-wait-as-idle.file-close-only")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Only used when 'sink.report-io-wait-as-idle' is true. "
+                                    + "If true, only the time spent waiting for data files to be closed "
+                                    + "(for example waiting for an S3 upload) counts as idle. "
+                                    + "The rest of the checkpoint work, such as encoding the buffered records, "
+                                    + "still counts as busy, so the autoscaler sees it as load. "
+                                    + "If false, the whole checkpoint preparation counts as idle.");
+
     public static final ConfigOption<Boolean> SCAN_REMOVE_NORMALIZE =
             key("scan.remove-normalize")
                     .booleanType()

@@ -99,6 +99,7 @@ public abstract class TableWriteOperator<IN> extends PrepareCommitOperator<IN, C
         if (writeRestore != null) {
             write.setWriteRestore(writeRestore);
         }
+        write.withIoWaitObserver(ioWaitObserver());
         this.writeRefresher = WriterRefresher.create(write.streamingMode(), table, write::replace);
     }
 

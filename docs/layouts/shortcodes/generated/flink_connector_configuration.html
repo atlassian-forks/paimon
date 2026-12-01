@@ -303,6 +303,12 @@ under the License.
             <td>If true, the time the sink spends blocked in the checkpoint flush (prepareCommit, which mostly waits on file system I/O) is reported as idle time instead of busy time. Flink's busyTimeMsPerSecond metric, and therefore the autoscaler, then does not treat this I/O wait as load. Note that the CPU time spent in the flush is also counted as idle.</td>
         </tr>
         <tr>
+            <td><h5>sink.report-io-wait-as-idle.file-close-only</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Only used when 'sink.report-io-wait-as-idle' is true. If true, only the time spent waiting for data files to be closed (for example waiting for an S3 upload) counts as idle. The rest of the checkpoint work, such as encoding the buffered records, still counts as busy, so the autoscaler sees it as load. If false, the whole checkpoint preparation counts as idle.</td>
+        </tr>
+        <tr>
             <td><h5>sink.savepoint.auto-tag</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>

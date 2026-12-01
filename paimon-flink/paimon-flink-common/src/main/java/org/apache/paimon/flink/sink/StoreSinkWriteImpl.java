@@ -31,6 +31,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.SinkRecord;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.utils.IoWaitObserver;
 
 import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.io.disk.iomanager.IOManager;
@@ -59,6 +60,7 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
     @Nullable private final MetricGroup metricGroup;
 
     protected TableWriteImpl<?> write;
+    private IoWaitObserver ioWaitObserver = IoWaitObserver.NOOP;
 
     public StoreSinkWriteImpl(
             FileStoreTable table,
@@ -87,12 +89,19 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
                         .withIOManager(paimonIOManager)
                         .withIgnorePreviousFiles(ignorePreviousFiles)
                         .withBucketMode(table.bucketMode())
-                        .withMemoryPoolFactory(memoryPoolFactory);
+                        .withMemoryPoolFactory(memoryPoolFactory)
+                        .withIoWaitObserver(ioWaitObserver);
 
         if (metricGroup != null) {
             tableWrite.withMetricRegistry(new FlinkMetricRegistry(metricGroup));
         }
         return tableWrite;
+    }
+
+    @Override
+    public void withIoWaitObserver(IoWaitObserver ioWaitObserver) {
+        this.ioWaitObserver = ioWaitObserver;
+        write.withIoWaitObserver(ioWaitObserver);
     }
 
     public void withCompactExecutor(ExecutorService compactExecutor) {
