@@ -41,6 +41,8 @@ import org.apache.paimon.utils.IoWaitObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -48,7 +50,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -157,6 +163,76 @@ public class PrepareCommitParallelismTest {
         write.close();
     }
 
+    @Test
+    public void testCancelWhileWaitingForFreeCloseThread() throws Exception {
+        // Every close hangs, like an S3 upload that never returns, and ignores interrupts.
+        CountDownLatch release = new CountDownLatch(1);
+        SlowCloseFileIO fileIO = new SlowCloseFileIO(0, -1, release);
+        int parallelism = 2;
+        FileStoreTable table = createTable("cancel", parallelism, fileIO);
+        TableWriteImpl<?> write = table.newWrite(UUID.randomUUID().toString());
+        writeRecords(write);
+
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread caller =
+                new Thread(
+                        () -> {
+                            try {
+                                write.prepareCommit(false, 0);
+                            } catch (Throwable t) {
+                                failure.set(t);
+                            }
+                        },
+                        "prepare-commit-caller");
+        caller.start();
+        try {
+            // All close threads are stuck and the caller waits for a free one.
+            waitUntil(
+                    () ->
+                            fileIO.blockedCloses.get() == parallelism
+                                    && caller.getState() == Thread.State.WAITING);
+
+            // Cancel the task. The caller must leave although the closes are still stuck.
+            caller.interrupt();
+            caller.join(30_000);
+
+            assertThat(caller.isAlive()).isFalse();
+            assertThat(failure.get()).hasStackTraceContaining("Interrupted while waiting");
+        } finally {
+            release.countDown();
+        }
+        write.close();
+    }
+
+    @Test
+    public void testWritersWithoutDetailedReportingReportWholeCommitAsWait() throws Exception {
+        // An append-only writer cannot tell its I/O wait apart, so each of its commit
+        // preparations is reported as one wait. Otherwise the file-close-only mode would count
+        // all of its waiting as busy time.
+        RecordingObserver observer = new RecordingObserver();
+        FileStoreTable table = createAppendOnlyTable("append-only", new SlowCloseFileIO(5, -1));
+        TableWriteImpl<?> write =
+                table.newWrite(UUID.randomUUID().toString()).withIoWaitObserver(observer);
+        writeRecords(write);
+
+        List<CommitMessage> messages = write.prepareCommit(false, 0);
+        write.close();
+
+        assertThat(messages).hasSize(NUM_PARTITIONS * NUM_BUCKETS);
+        assertThat(observer.started).hasSameSizeAs(messages);
+        assertThat(observer.ended).hasSameSizeAs(messages);
+        assertThat(observer.wrongThreadCalls).isEmpty();
+        assertThat(observer.depthViolations.get()).isEqualTo(0);
+    }
+
+    private static void waitUntil(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (!condition.getAsBoolean()) {
+            assertThat(System.nanoTime()).isLessThan(deadline);
+            Thread.sleep(10);
+        }
+    }
+
     private List<String> writeAndDescribe(String name, int parallelism, SlowCloseFileIO fileIO)
             throws Exception {
         return writeAndDescribe(name, parallelism, fileIO, IoWaitObserver.NOOP);
@@ -236,6 +312,24 @@ public class PrepareCommitParallelismTest {
         }
     }
 
+    private FileStoreTable createAppendOnlyTable(String name, LocalFileIO fileIO) throws Exception {
+        Path tablePath = new Path(tempDir.toString(), name);
+        Options conf = new Options();
+        conf.set(CoreOptions.BUCKET, NUM_BUCKETS);
+        conf.set(CoreOptions.BUCKET_KEY, "k");
+        conf.set(CoreOptions.WRITE_ONLY, true);
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new Schema(
+                                ROW_TYPE.getFields(),
+                                Collections.singletonList("pt"),
+                                Collections.emptyList(),
+                                conf.toMap(),
+                                ""));
+        return FileStoreTableFactory.create(fileIO, tablePath, tableSchema);
+    }
+
     private FileStoreTable createTable(String name, int parallelism, LocalFileIO fileIO)
             throws Exception {
         Path tablePath = new Path(tempDir.toString(), name);
@@ -300,9 +394,38 @@ public class PrepareCommitParallelismTest {
         private final AtomicInteger concurrentCloses = new AtomicInteger();
         private final AtomicInteger maxConcurrentCloses = new AtomicInteger();
 
+        // While set, every close hangs until it is released and ignores interrupts.
+        @Nullable private final CountDownLatch blockClose;
+        private final AtomicInteger blockedCloses = new AtomicInteger();
+
         private SlowCloseFileIO(long closeMillis, int failOnClose) {
+            this(closeMillis, failOnClose, null);
+        }
+
+        private SlowCloseFileIO(
+                long closeMillis, int failOnClose, @Nullable CountDownLatch blockClose) {
             this.closeMillis = closeMillis;
             this.failOnClose = failOnClose;
+            this.blockClose = blockClose;
+        }
+
+        private void blockUntilReleased() {
+            if (blockClose == null) {
+                return;
+            }
+            blockedCloses.incrementAndGet();
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    blockClose.await();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         @Override
@@ -343,6 +466,7 @@ public class PrepareCommitParallelismTest {
                     int now = concurrentCloses.incrementAndGet();
                     maxConcurrentCloses.accumulateAndGet(now, Math::max);
                     try {
+                        blockUntilReleased();
                         if (closeMillis > 0) {
                             Thread.sleep(closeMillis);
                         }

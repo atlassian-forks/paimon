@@ -168,15 +168,38 @@ public class PrepareCommitOperatorIdleTimeTest {
     }
 
     @Test
-    public void testFileCloseOnlyNeedsTheIdleFlag() throws Exception {
+    public void testFileCloseOnlyWorksWithoutTheWholeFlushOption() throws Exception {
         try (Harness h = new Harness(false, true, FlushAction.SLEEP)) {
             TimerGauge idle = h.idleTimer();
             IoWaitObserver observer = h.operator().ioWaitObserver();
 
-            observer.waitStarted();
+            // the whole flush is not idle ...
+            h.harness.prepareSnapshotPreBarrier(1L);
+            assertThat(h.operator().timerRunningDuringFlush).isFalse();
+            assertThat(idle.getAccumulatedCount()).isEqualTo(0);
 
-            assertThat(idle.isMeasuring()).isFalse();
+            // ... only the reported wait is
+            observer.waitStarted();
+            assertThat(idle.isMeasuring()).isTrue();
+            Thread.sleep(FLUSH_MILLIS);
             observer.waitEnded();
+            assertThat(idle.isMeasuring()).isFalse();
+            assertThat(idle.getAccumulatedCount()).isGreaterThanOrEqualTo(FLUSH_MILLIS - 20);
+        }
+    }
+
+    @Test
+    public void testNothingIsIdleWhenBothOptionsAreOff() throws Exception {
+        try (Harness h = new Harness(false, false, FlushAction.SLEEP)) {
+            TimerGauge idle = h.idleTimer();
+            IoWaitObserver observer = h.operator().ioWaitObserver();
+
+            h.harness.prepareSnapshotPreBarrier(1L);
+            observer.waitStarted();
+            observer.waitEnded();
+
+            assertThat(h.operator().timerRunningDuringFlush).isFalse();
+            assertThat(idle.getAccumulatedCount()).isEqualTo(0);
         }
     }
 

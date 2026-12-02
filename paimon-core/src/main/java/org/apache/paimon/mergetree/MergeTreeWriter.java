@@ -59,6 +59,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.stream.Collectors;
 
 /** A {@link RecordWriter} to write records and generate {@link CompactIncrement}. */
@@ -353,11 +354,19 @@ public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
                         };
                 try {
                     closeExecutor.execute(closeTask);
-                } catch (RuntimeException e) {
-                    // The task could not be handed off (for example the pool is shut down). Close
-                    // the files on this thread instead, so they are never left open and the data
-                    // is still written.
+                } catch (RejectedExecutionException e) {
+                    // The pool is shut down, so no thread can take the task. Close the files on
+                    // this thread instead, so they are never left open and the data is written.
                     closeTask.run();
+                } catch (Throwable t) {
+                    // Any other failure, most importantly an interrupt (the task is being
+                    // cancelled) while waiting for a free thread. Do not wait for I/O again here.
+                    // Abort the writers instead, which closes them and deletes the partial files.
+                    if (changelogWriter != null) {
+                        changelogWriter.abort();
+                    }
+                    dataWriter.abort();
+                    throw t;
                 }
             }
         }

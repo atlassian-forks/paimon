@@ -258,12 +258,16 @@ public class FlinkConnectorOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Only used when 'sink.report-io-wait-as-idle' is true. "
-                                    + "If true, only the time spent waiting for data files to be closed "
-                                    + "(for example waiting for an S3 upload) counts as idle. "
+                            "If true, only the time spent waiting for data files to be closed "
+                                    + "(for example waiting for an S3 upload) is reported as idle time. "
                                     + "The rest of the checkpoint work, such as encoding the buffered records, "
                                     + "still counts as busy, so the autoscaler sees it as load. "
-                                    + "If false, the whole checkpoint preparation counts as idle.");
+                                    + "This option works on its own, it does not need "
+                                    + "'sink.report-io-wait-as-idle'. If both are true, only the file close "
+                                    + "wait is reported as idle. "
+                                    + "Writers that cannot tell their I/O wait apart from the rest "
+                                    + "(for example append-only writers) report their whole checkpoint "
+                                    + "preparation as idle.");
 
     public static final ConfigOption<Boolean> SCAN_REMOVE_NORMALIZE =
             key("scan.remove-normalize")

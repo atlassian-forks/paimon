@@ -78,6 +78,9 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     private static final Logger LOG = LoggerFactory.getLogger(AbstractFileStoreWrite.class);
     private static final Logger MEMORY_LOG = LoggerFactory.getLogger(MemoryDiagnostics.class);
 
+    /** How long to wait for running file closes after a failure or cancel, at most. */
+    private static final long CANCEL_WAIT_SECONDS = 10;
+
     private final int writerNumberMax;
     private final int prepareCommitParallelism;
     @Nullable private ExecutorService prepareCommitExecutor;
@@ -241,7 +244,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
             }
         } catch (Throwable t) {
             if (pendingCommits != null) {
-                finishRemainingQuietly(pendingCommits, t);
+                cancelPendingCloses(pendingCommits);
             }
             throw t;
         }
@@ -379,32 +382,44 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                 }
             }
         } catch (Throwable t) {
-            finishRemainingQuietly(pendingCommits, t);
+            cancelPendingCloses(pendingCommits);
             throw t;
         }
         return pendingCommits;
     }
 
     /**
-     * Called after a failure. Waits until all file closes that are still running have ended, so no
-     * background thread keeps writing to S3 after the failure is reported. Errors found while
-     * waiting are attached to the original error, so none are hidden.
+     * Called after a failure or a cancel. Stops the file closes that are still running: the close
+     * threads are interrupted, so a close that is in progress gives up and deletes its partial
+     * file. Then it waits a short, fixed time for the threads to end. It never waits for a stuck
+     * upload for longer than that, so a hanging S3 call cannot block the task from stopping.
      *
-     * <p>Files that were written this way are not committed. The checkpoint fails and the job
-     * restarts from the last successful checkpoint and re-reads the input, so no records are lost.
-     * The files are left behind as unreferenced orphan files. They take up space but are never
+     * <p>Nothing from this attempt is committed. The checkpoint fails and the job restarts from the
+     * last successful checkpoint and re-reads the input, so no records are lost. Files that were
+     * already closed stay behind as unreferenced orphan files. They take up space but are never
      * read, and the {@code remove_orphan_files} procedure can delete them.
      */
-    private void finishRemainingQuietly(
-            Map<WriterContainer<T>, PendingWriterCommit> pendingCommits, Throwable original) {
-        for (PendingWriterCommit pending : pendingCommits.values()) {
-            try {
-                pending.commit.finish();
-            } catch (Throwable t) {
-                original.addSuppressed(t);
-            }
-        }
+    private void cancelPendingCloses(Map<WriterContainer<T>, PendingWriterCommit> pendingCommits) {
         pendingCommits.clear();
+        ExecutorService pool = prepareCommitExecutor;
+        // The next prepareCommit gets a fresh pool.
+        prepareCommitExecutor = null;
+        if (pool == null) {
+            return;
+        }
+        pool.shutdownNow();
+        try {
+            if (!pool.awaitTermination(CANCEL_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                LOG.warn(
+                        "Some data files of table {} are still closing {} seconds after the "
+                                + "commit preparation was cancelled. Not waiting any longer.",
+                        tableName,
+                        CANCEL_WAIT_SECONDS);
+            }
+        } catch (InterruptedException e) {
+            // The task is being cancelled, keep the flag and stop waiting.
+            Thread.currentThread().interrupt();
+        }
     }
 
     private Executor boundedCloseExecutor() {
@@ -422,7 +437,14 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
             if (!permits.tryAcquire()) {
                 ioWaitObserver.waitStarted();
                 try {
-                    permits.acquireUninterruptibly();
+                    // Interruptible on purpose: if the task is cancelled while all close threads
+                    // are stuck (for example on a hanging S3 upload), this thread must be able to
+                    // leave instead of waiting for the uploads.
+                    permits.acquire();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(
+                            "Interrupted while waiting for a free thread to close data files.", e);
                 } finally {
                     ioWaitObserver.waitEnded();
                 }

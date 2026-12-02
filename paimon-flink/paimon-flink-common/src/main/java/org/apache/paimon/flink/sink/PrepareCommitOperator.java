@@ -81,7 +81,9 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
             Output<StreamRecord<OUT>> output) {
         super.setup(containingTask, config, output);
 
-        if (options.get(SINK_REPORT_IO_WAIT_AS_IDLE)) {
+        // Either option needs Flink's idle timer. They are independent of each other.
+        if (options.get(SINK_REPORT_IO_WAIT_AS_IDLE)
+                || options.get(SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY)) {
             idleTimer =
                     containingTask
                             .getEnvironment()
@@ -142,8 +144,9 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
      * committables, because Flink accounts downstream back pressure separately. Note that the CPU
      * time spent in the flush is reported as idle as well.
      *
-     * <p>If {@code sink.report-io-wait-as-idle.file-close-only} is on, this method reports nothing.
-     * The writer then reports only its file-close waits, through {@link #ioWaitObserver()}.
+     * <p>This is the behavior of {@code sink.report-io-wait-as-idle} on its own. If {@code
+     * sink.report-io-wait-as-idle.file-close-only} is on as well, this method reports nothing and
+     * only the file-close waits are reported, through {@link #ioWaitObserver()}.
      */
     private List<OUT> prepareCommitAsIdle(boolean waitCompaction, long checkpointId)
             throws IOException {
@@ -151,6 +154,7 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
         // (TimerGauge#markStart is a no-op then) is not cut short by our markEnd.
         boolean ownsTimer =
                 idleTimer != null
+                        && options.get(SINK_REPORT_IO_WAIT_AS_IDLE)
                         && !options.get(SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY)
                         && !idleTimer.isMeasuring();
         if (ownsTimer) {
@@ -168,8 +172,10 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
     /**
      * Returns the observer the writer tells when it starts and stops waiting for file I/O. Each
      * such wait is counted as idle time. This only happens if {@code
-     * sink.report-io-wait-as-idle.file-close-only} is on. Otherwise it does nothing, because then
-     * {@link #prepareCommitAsIdle} already counts the whole checkpoint preparation as idle.
+     * sink.report-io-wait-as-idle.file-close-only} is on, whether or not {@code
+     * sink.report-io-wait-as-idle} is on. Otherwise it does nothing: either nothing is reported
+     * (the default), or {@link #prepareCommitAsIdle} counts the whole checkpoint preparation as
+     * idle.
      */
     protected IoWaitObserver ioWaitObserver() {
         if (idleTimer == null || !options.get(SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY)) {
