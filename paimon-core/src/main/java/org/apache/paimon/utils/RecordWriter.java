@@ -76,13 +76,9 @@ public interface RecordWriter<T> {
      * the next writer meanwhile. The caller must then call {@link PendingCommit#finish()} exactly
      * once, on the same thread. The result is the same as {@link #prepareCommit(boolean)}.
      *
-     * <p>The default implementation does everything right away and ignores the executor. It cannot
-     * tell which part of {@link #prepareCommit(boolean)} is I/O wait, so it reports the whole call
-     * as one wait. So a writer that does not report its I/O waits in detail, such as the
-     * append-only writer, has its whole commit preparation counted as idle when the observer is
-     * active. The observer is only active if the user turned on {@code
-     * sink.report-io-wait-as-idle.file-close-only}. By default nothing is reported and the time
-     * counts as busy.
+     * <p>The default implementation does everything right away, ignores the executor and reports no
+     * I/O wait. So a writer that does not override this, such as the append-only writer, is not
+     * affected by the I/O wait reporting at all.
      *
      * @param closeExecutor runs the slow file closing. {@code execute} may block when all its
      *     threads are busy. With {@code null} everything runs on the calling thread.
@@ -91,13 +87,7 @@ public interface RecordWriter<T> {
     default PendingCommit beginPrepareCommit(
             boolean waitCompaction, @Nullable Executor closeExecutor, IoWaitObserver ioWaitObserver)
             throws Exception {
-        CommitIncrement increment;
-        ioWaitObserver.waitStarted();
-        try {
-            increment = prepareCommit(waitCompaction);
-        } finally {
-            ioWaitObserver.waitEnded();
-        }
+        CommitIncrement increment = prepareCommit(waitCompaction);
         return () -> increment;
     }
 

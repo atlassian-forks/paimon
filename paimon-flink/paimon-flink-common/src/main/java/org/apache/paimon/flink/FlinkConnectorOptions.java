@@ -265,9 +265,9 @@ public class FlinkConnectorOptions {
                                     + "This option works on its own, it does not need "
                                     + "'sink.report-io-wait-as-idle'. If both are true, only the file close "
                                     + "wait is reported as idle. "
-                                    + "Writers and operators that cannot tell their I/O wait apart from the rest "
-                                    + "(for example append-only writers and standalone compaction operators) "
-                                    + "report their whole checkpoint preparation as idle.");
+                                    + "Only writers that report their file close wait are affected. Others, for "
+                                    + "example append-only writers and standalone compaction operators, "
+                                    + "stay busy.");
 
     public static final ConfigOption<Boolean> SCAN_REMOVE_NORMALIZE =
             key("scan.remove-normalize")

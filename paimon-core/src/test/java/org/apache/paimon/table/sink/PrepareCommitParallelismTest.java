@@ -205,10 +205,9 @@ public class PrepareCommitParallelismTest {
     }
 
     @Test
-    public void testWritersWithoutDetailedReportingReportWholeCommitAsWait() throws Exception {
-        // An append-only writer cannot tell its I/O wait apart, so each of its commit
-        // preparations is reported as one wait. Otherwise the file-close-only mode would count
-        // all of its waiting as busy time.
+    public void testWritersWithoutWaitReportingAreNotAffected() throws Exception {
+        // An append-only writer does not report its I/O wait. With the observer active it must
+        // report nothing at all, so its commit preparation stays as it was (busy).
         RecordingObserver observer = new RecordingObserver();
         FileStoreTable table = createAppendOnlyTable("append-only", new SlowCloseFileIO(5, -1));
         TableWriteImpl<?> write =
@@ -219,10 +218,8 @@ public class PrepareCommitParallelismTest {
         write.close();
 
         assertThat(messages).hasSize(NUM_PARTITIONS * NUM_BUCKETS);
-        assertThat(observer.started).hasSameSizeAs(messages);
-        assertThat(observer.ended).hasSameSizeAs(messages);
-        assertThat(observer.wrongThreadCalls).isEmpty();
-        assertThat(observer.depthViolations.get()).isEqualTo(0);
+        assertThat(observer.started).isEmpty();
+        assertThat(observer.ended).isEmpty();
     }
 
     private static void waitUntil(BooleanSupplier condition) throws InterruptedException {
