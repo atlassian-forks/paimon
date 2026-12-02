@@ -203,6 +203,40 @@ public class PrepareCommitOperatorIdleTimeTest {
         }
     }
 
+    @Test
+    public void testOperatorWithoutObserverSupportKeepsWholeFlushIdle() throws Exception {
+        // like StoreCompactOperator: with file-close-only the flush must still be reported idle,
+        // otherwise all of its I/O wait would count as busy
+        for (boolean wholeFlushOption : new boolean[] {true, false}) {
+            try (Harness h = new Harness(wholeFlushOption, true, false, FlushAction.SLEEP)) {
+                TimerGauge idle = h.idleTimer();
+
+                h.harness.prepareSnapshotPreBarrier(1L);
+
+                assertThat(h.operator().timerRunningDuringFlush).isTrue();
+                assertThat(idle.getAccumulatedCount()).isGreaterThanOrEqualTo(FLUSH_MILLIS - 20);
+
+                // and nothing is reported twice by an observer
+                IoWaitObserver observer = h.operator().ioWaitObserver();
+                observer.waitStarted();
+                assertThat(idle.isMeasuring()).isFalse();
+                observer.waitEnded();
+            }
+        }
+    }
+
+    @Test
+    public void testOperatorWithoutObserverSupportIsBusyByDefault() throws Exception {
+        try (Harness h = new Harness(false, false, false, FlushAction.SLEEP)) {
+            TimerGauge idle = h.idleTimer();
+
+            h.harness.prepareSnapshotPreBarrier(1L);
+
+            assertThat(h.operator().timerRunningDuringFlush).isFalse();
+            assertThat(idle.getAccumulatedCount()).isEqualTo(0);
+        }
+    }
+
     private enum FlushAction {
         SLEEP,
         THROW
@@ -212,12 +246,22 @@ public class PrepareCommitOperatorIdleTimeTest {
     private static class BlockingFlushOperator extends PrepareCommitOperator<String, String> {
 
         private final FlushAction action;
+        private final boolean supportsObserver;
         volatile boolean timerRunningDuringFlush;
 
         BlockingFlushOperator(
-                StreamOperatorParameters<String> parameters, Options options, FlushAction action) {
+                StreamOperatorParameters<String> parameters,
+                Options options,
+                FlushAction action,
+                boolean supportsObserver) {
             super(parameters, options);
             this.action = action;
+            this.supportsObserver = supportsObserver;
+        }
+
+        @Override
+        protected boolean supportsIoWaitObserver() {
+            return supportsObserver;
         }
 
         @Override
@@ -250,17 +294,19 @@ public class PrepareCommitOperatorIdleTimeTest {
             extends PrepareCommitOperator.Factory<String, String> {
 
         private final FlushAction action;
+        private final boolean supportsObserver;
 
-        BlockingFlushFactory(Options options, FlushAction action) {
+        BlockingFlushFactory(Options options, FlushAction action, boolean supportsObserver) {
             super(options);
             this.action = action;
+            this.supportsObserver = supportsObserver;
         }
 
         @Override
         @SuppressWarnings("unchecked")
         public <T extends StreamOperator<String>> T createStreamOperator(
                 StreamOperatorParameters<String> parameters) {
-            return (T) new BlockingFlushOperator(parameters, options, action);
+            return (T) new BlockingFlushOperator(parameters, options, action, supportsObserver);
         }
 
         @Override
@@ -280,6 +326,16 @@ public class PrepareCommitOperatorIdleTimeTest {
 
         Harness(boolean reportIoWaitAsIdle, boolean fileCloseOnly, FlushAction action)
                 throws Exception {
+            this(reportIoWaitAsIdle, fileCloseOnly, true, action);
+        }
+
+        /** {@code supportsObserver} is true for operators that wire the observer to the writer. */
+        Harness(
+                boolean reportIoWaitAsIdle,
+                boolean fileCloseOnly,
+                boolean supportsObserver,
+                FlushAction action)
+                throws Exception {
             Options options = new Options();
             options.set(FlinkConnectorOptions.SINK_REPORT_IO_WAIT_AS_IDLE, reportIoWaitAsIdle);
             options.set(
@@ -287,7 +343,7 @@ public class PrepareCommitOperatorIdleTimeTest {
                     fileCloseOnly);
             harness =
                     new OneInputStreamOperatorTestHarness<>(
-                            new BlockingFlushFactory(options, action));
+                            new BlockingFlushFactory(options, action, supportsObserver));
             harness.open();
         }
 

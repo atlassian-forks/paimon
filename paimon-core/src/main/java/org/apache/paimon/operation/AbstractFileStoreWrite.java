@@ -398,6 +398,11 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
      * last successful checkpoint and re-reads the input, so no records are lost. Files that were
      * already closed stay behind as unreferenced orphan files. They take up space but are never
      * read, and the {@code remove_orphan_files} procedure can delete them.
+     *
+     * <p>Known limitation: the 10 second limit only covers the close threads. If the task thread
+     * itself has to abort a file (for example while a close is being handed off), that abort closes
+     * the output stream on the task thread, and a call that ignores interrupts can still block
+     * there. The sequential code path has the same limit, so this is not new.
      */
     private void cancelPendingCloses(Map<WriterContainer<T>, PendingWriterCommit> pendingCommits) {
         pendingCommits.clear();

@@ -306,7 +306,7 @@ under the License.
             <td><h5>sink.report-io-wait-as-idle.file-close-only</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
-            <td>If true, only the time spent waiting for data files to be closed (for example waiting for an S3 upload) is reported as idle time. The rest of the checkpoint work, such as encoding the buffered records, still counts as busy, so the autoscaler sees it as load. This option works on its own, it does not need 'sink.report-io-wait-as-idle'. If both are true, only the file close wait is reported as idle. Writers that cannot tell their I/O wait apart from the rest (for example append-only writers) report their whole checkpoint preparation as idle.</td>
+            <td>If true, only the time spent waiting for data files to be closed (for example waiting for an S3 upload) is reported as idle time. The rest of the checkpoint work, such as encoding the buffered records, still counts as busy, so the autoscaler sees it as load. This option works on its own, it does not need 'sink.report-io-wait-as-idle'. If both are true, only the file close wait is reported as idle. Writers and operators that cannot tell their I/O wait apart from the rest (for example append-only writers and standalone compaction operators) report their whole checkpoint preparation as idle.</td>
         </tr>
         <tr>
             <td><h5>sink.savepoint.auto-tag</h5></td>
