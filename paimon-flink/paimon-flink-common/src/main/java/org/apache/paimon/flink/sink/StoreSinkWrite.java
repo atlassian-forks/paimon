@@ -28,6 +28,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.SinkRecord;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.utils.IoWaitObserver;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SerializableRunnable;
 
@@ -49,6 +50,9 @@ import static org.apache.paimon.flink.FlinkConnectorOptions.CHANGELOG_PRODUCER_F
 public interface StoreSinkWrite {
 
     void setWriteRestore(WriteRestore writeRestore);
+
+    /** Report the time the writer blocks on file system I/O while preparing a commit. */
+    default void withIoWaitObserver(IoWaitObserver ioWaitObserver) {}
 
     @Nullable
     SinkRecord write(InternalRow rowData) throws Exception;

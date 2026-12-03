@@ -30,6 +30,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.SinkRecord;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CommitIncrement;
+import org.apache.paimon.utils.IoWaitObserver;
 import org.apache.paimon.utils.RecordWriter;
 import org.apache.paimon.utils.Restorable;
 
@@ -81,6 +82,14 @@ public interface FileStoreWrite<T> extends Restorable<List<FileStoreWrite.State<
     FileStoreWrite<T> withMetricRegistry(MetricRegistry metricRegistry);
 
     void withCompactExecutor(ExecutorService compactExecutor);
+
+    /**
+     * Report the time the writer thread blocks on file system I/O while preparing a commit. Writers
+     * that do not support it ignore the observer.
+     */
+    default FileStoreWrite<T> withIoWaitObserver(IoWaitObserver ioWaitObserver) {
+        return this;
+    }
 
     /**
      * Write the data to the store according to the partition and bucket.

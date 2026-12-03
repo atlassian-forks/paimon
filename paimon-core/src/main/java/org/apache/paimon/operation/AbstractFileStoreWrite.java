@@ -39,6 +39,8 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CommitIncrement;
 import org.apache.paimon.utils.ExecutorThreadFactory;
+import org.apache.paimon.utils.IoWaitObserver;
+import org.apache.paimon.utils.MemoryDiagnostics;
 import org.apache.paimon.utils.RecordWriter;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -50,11 +52,15 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static org.apache.paimon.CoreOptions.PARTITION_DEFAULT_NAME;
@@ -70,8 +76,15 @@ import static org.apache.paimon.utils.FileStorePathFactory.getPartitionComputer;
 public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
 
     private static final Logger LOG = LoggerFactory.getLogger(AbstractFileStoreWrite.class);
+    private static final Logger MEMORY_LOG = LoggerFactory.getLogger(MemoryDiagnostics.class);
+
+    /** How long to wait for running file closes after a failure or cancel, at most. */
+    private static final long CANCEL_WAIT_SECONDS = 10;
 
     private final int writerNumberMax;
+    private final int prepareCommitParallelism;
+    @Nullable private ExecutorService prepareCommitExecutor;
+    private IoWaitObserver ioWaitObserver = IoWaitObserver.NOOP;
     @Nullable private final DynamicBucketIndexMaintainer.Factory dbMaintainerFactory;
     @Nullable private final BucketedDvMaintainer.Factory dvMaintainerFactory;
     private final int numBuckets;
@@ -90,6 +103,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     protected CompactionMetrics compactionMetrics = null;
     protected final String tableName;
     private final boolean legacyPartitionName;
+    private long lastMemoryLogNanos;
 
     protected AbstractFileStoreWrite(
             SnapshotManager snapshotManager,
@@ -113,7 +127,14 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
         this.writers = new HashMap<>();
         this.tableName = tableName;
         this.writerNumberMax = options.writeMaxWritersToSpill();
+        this.prepareCommitParallelism = Math.max(1, options.writePrepareCommitParallelism());
         this.legacyPartitionName = options.legacyPartitionName();
+    }
+
+    @Override
+    public FileStoreWrite<T> withIoWaitObserver(IoWaitObserver ioWaitObserver) {
+        this.ioWaitObserver = ioWaitObserver;
+        return this;
     }
 
     @Override
@@ -152,15 +173,23 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     @Override
     public void write(BinaryRow partition, int bucket, T data) throws Exception {
         WriterContainer<T> container = getWriterWrapper(partition, bucket);
+        long writeStartNanos = System.nanoTime();
         container.writer.write(data);
+        long writeNanos = elapsedNanos(writeStartNanos);
+        container.recordWrite(writeNanos);
         if (container.dynamicBucketMaintainer != null) {
+            long notifyStartNanos = System.nanoTime();
             container.dynamicBucketMaintainer.notifyNewRecord((KeyValue) data);
+            container.recordDynamicBucketNotify(elapsedNanos(notifyStartNanos));
         }
     }
 
     @Override
     public void compact(BinaryRow partition, int bucket, boolean fullCompaction) throws Exception {
-        getWriterWrapper(partition, bucket).writer.compact(fullCompaction);
+        WriterContainer<T> container = getWriterWrapper(partition, bucket);
+        long compactStartNanos = System.nanoTime();
+        container.writer.compact(fullCompaction);
+        container.recordCompact(elapsedNanos(compactStartNanos));
     }
 
     @Override
@@ -184,6 +213,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     @Override
     public List<CommitMessage> prepareCommit(boolean waitCompaction, long commitIdentifier)
             throws Exception {
+        logMemoryObservation("prepare-commit");
         Function<WriterContainer<T>, Boolean> writerCleanChecker;
         if (writers.values().stream()
                         .map(Map::values)
@@ -200,6 +230,34 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
 
         List<CommitMessage> result = new ArrayList<>();
 
+        Map<WriterContainer<T>, PendingWriterCommit> pendingCommits =
+                prepareCommitParallelism > 1 ? beginAllPrepareCommits(waitCompaction) : null;
+        try {
+            collectCommitMessages(
+                    waitCompaction, commitIdentifier, writerCleanChecker, pendingCommits, result);
+            // Safety net: every started writer must have been finished above. If one was missed
+            // its files would be written but never committed, so fail instead of dropping them.
+            if (pendingCommits != null && !pendingCommits.isEmpty()) {
+                throw new IllegalStateException(
+                        pendingCommits.size()
+                                + " writers started preparing their commit but were never finished.");
+            }
+        } catch (Throwable t) {
+            if (pendingCommits != null) {
+                cancelPendingCloses(pendingCommits);
+            }
+            throw t;
+        }
+        return result;
+    }
+
+    private void collectCommitMessages(
+            boolean waitCompaction,
+            long commitIdentifier,
+            Function<WriterContainer<T>, Boolean> writerCleanChecker,
+            @Nullable Map<WriterContainer<T>, PendingWriterCommit> pendingCommits,
+            List<CommitMessage> result)
+            throws Exception {
         Iterator<Map.Entry<BinaryRow, Map<Integer, WriterContainer<T>>>> partIter =
                 writers.entrySet().iterator();
         while (partIter.hasNext()) {
@@ -212,7 +270,25 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                 int bucket = entry.getKey();
                 WriterContainer<T> writerContainer = entry.getValue();
 
-                CommitIncrement increment = writerContainer.writer.prepareCommit(waitCompaction);
+                long prepareCommitStartNanos = System.nanoTime();
+                PendingWriterCommit pendingCommit =
+                        pendingCommits == null ? null : pendingCommits.get(writerContainer);
+                CommitIncrement increment;
+                long prepareCommitNanos;
+                if (pendingCommit == null) {
+                    increment =
+                            writerContainer
+                                    .writer
+                                    .beginPrepareCommit(waitCompaction, null, ioWaitObserver)
+                                    .finish();
+                    prepareCommitNanos = elapsedNanos(prepareCommitStartNanos);
+                } else {
+                    pendingCommits.remove(writerContainer);
+                    increment = pendingCommit.commit.finish();
+                    prepareCommitNanos =
+                            pendingCommit.beginNanos + elapsedNanos(prepareCommitStartNanos);
+                }
+                writerContainer.recordPrepareCommit(prepareCommitNanos);
                 DataIncrement newFilesIncrement = increment.newFilesIncrement();
                 CompactIncrement compactIncrement = increment.compactIncrement();
                 if (writerContainer.dynamicBucketMaintainer != null) {
@@ -234,6 +310,17 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                                 newFilesIncrement,
                                 compactIncrement);
                 result.add(committable);
+                logWriterBucketStats(
+                        "prepare-commit",
+                        partition,
+                        bucket,
+                        writerContainer,
+                        prepareCommitNanos,
+                        newFilesIncrement,
+                        compactIncrement,
+                        waitCompaction,
+                        commitIdentifier,
+                        committable.isEmpty());
 
                 if (committable.isEmpty()) {
                     if (writerCleanChecker.apply(writerContainer)) {
@@ -263,8 +350,134 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                 partIter.remove();
             }
         }
+    }
 
-        return result;
+    /**
+     * Step 1 of the parallel commit preparation: go through all writers one by one and start
+     * preparing each. For every writer this encodes its buffered records (on this thread) and then
+     * hands the slow part, closing the data file and waiting for S3, to a small thread pool. While
+     * that wait is running, this thread already moves on to the next writer.
+     *
+     * <p>The pool has {@code prepareCommitParallelism} threads and this thread blocks when all of
+     * them are busy. So at most {@code prepareCommitParallelism + 1} files are open at the same
+     * time, which keeps memory bounded however many buckets there are.
+     *
+     * <p>Nothing is committed here. Step 2 ({@link #collectCommitMessages}) waits for every writer
+     * to finish and builds the commit messages.
+     */
+    private Map<WriterContainer<T>, PendingWriterCommit> beginAllPrepareCommits(
+            boolean waitCompaction) throws Exception {
+        Map<WriterContainer<T>, PendingWriterCommit> pendingCommits = new IdentityHashMap<>();
+        Executor closeExecutor = boundedCloseExecutor();
+        try {
+            for (Map<Integer, WriterContainer<T>> bucketWriters : writers.values()) {
+                for (WriterContainer<T> writerContainer : bucketWriters.values()) {
+                    long beginStartNanos = System.nanoTime();
+                    RecordWriter.PendingCommit commit =
+                            writerContainer.writer.beginPrepareCommit(
+                                    waitCompaction, closeExecutor, ioWaitObserver);
+                    pendingCommits.put(
+                            writerContainer,
+                            new PendingWriterCommit(commit, elapsedNanos(beginStartNanos)));
+                }
+            }
+        } catch (Throwable t) {
+            cancelPendingCloses(pendingCommits);
+            throw t;
+        }
+        return pendingCommits;
+    }
+
+    /**
+     * Called after a failure or a cancel. Stops the file closes that are still running: the close
+     * threads are interrupted, so a close that is in progress gives up and deletes its partial
+     * file. Then it waits a short, fixed time for the threads to end. It never waits for a stuck
+     * upload for longer than that, so a hanging S3 call cannot block the task from stopping.
+     *
+     * <p>Nothing from this attempt is committed. The checkpoint fails and the job restarts from the
+     * last successful checkpoint and re-reads the input, so no records are lost. Files that were
+     * already closed stay behind as unreferenced orphan files. They take up space but are never
+     * read, and the {@code remove_orphan_files} procedure can delete them.
+     *
+     * <p>Known limitation: the 10 second limit only covers the close threads. If the task thread
+     * itself has to abort a file (for example while a close is being handed off), that abort closes
+     * the output stream on the task thread, and a call that ignores interrupts can still block
+     * there. The sequential code path has the same limit, so this is not new.
+     */
+    private void cancelPendingCloses(Map<WriterContainer<T>, PendingWriterCommit> pendingCommits) {
+        pendingCommits.clear();
+        ExecutorService pool = prepareCommitExecutor;
+        // The next prepareCommit gets a fresh pool.
+        prepareCommitExecutor = null;
+        if (pool == null) {
+            return;
+        }
+        pool.shutdownNow();
+        try {
+            if (!pool.awaitTermination(CANCEL_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                LOG.warn(
+                        "Some data files of table {} are still closing {} seconds after the "
+                                + "commit preparation was cancelled. Not waiting any longer.",
+                        tableName,
+                        CANCEL_WAIT_SECONDS);
+            }
+        } catch (InterruptedException e) {
+            // The task is being cancelled, keep the flag and stop waiting.
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private Executor boundedCloseExecutor() {
+        if (prepareCommitExecutor == null) {
+            prepareCommitExecutor =
+                    Executors.newFixedThreadPool(
+                            prepareCommitParallelism,
+                            new ExecutorThreadFactory("paimon-prepare-commit-close-" + tableName));
+        }
+        ExecutorService pool = prepareCommitExecutor;
+        // One permit per pool thread. A task is only submitted when a permit is free, otherwise
+        // the caller waits here. This is what limits the number of open files.
+        Semaphore permits = new Semaphore(prepareCommitParallelism);
+        return task -> {
+            if (!permits.tryAcquire()) {
+                ioWaitObserver.waitStarted();
+                try {
+                    // Interruptible on purpose: if the task is cancelled while all close threads
+                    // are stuck (for example on a hanging S3 upload), this thread must be able to
+                    // leave instead of waiting for the uploads.
+                    permits.acquire();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(
+                            "Interrupted while waiting for a free thread to close data files.", e);
+                } finally {
+                    ioWaitObserver.waitEnded();
+                }
+            }
+            try {
+                pool.execute(
+                        () -> {
+                            try {
+                                task.run();
+                            } finally {
+                                permits.release();
+                            }
+                        });
+            } catch (RuntimeException e) {
+                permits.release();
+                throw e;
+            }
+        };
+    }
+
+    private static class PendingWriterCommit {
+        private final RecordWriter.PendingCommit commit;
+        private final long beginNanos;
+
+        private PendingWriterCommit(RecordWriter.PendingCommit commit, long beginNanos) {
+            this.commit = commit;
+            this.beginNanos = beginNanos;
+        }
     }
 
     // This abstract function returns a whole function (instead of just a boolean value),
@@ -302,6 +515,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
 
     @Override
     public void close() throws Exception {
+        logMemoryObservation("close");
         for (Map<Integer, WriterContainer<T>> bucketWriters : writers.values()) {
             for (WriterContainer<T> writerContainer : bucketWriters.values()) {
                 writerContainer.writer.close();
@@ -310,6 +524,10 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
         writers.clear();
         if (lazyCompactExecutor != null && closeCompactExecutorWhenLeaving) {
             lazyCompactExecutor.shutdownNow();
+        }
+        if (prepareCommitExecutor != null) {
+            prepareCommitExecutor.shutdownNow();
+            prepareCommitExecutor = null;
         }
         if (compactionMetrics != null) {
             compactionMetrics.close();
@@ -366,6 +584,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     @Override
     public void restore(List<State<T>> states) {
         for (State<T> state : states) {
+            long createWriterStartNanos = System.nanoTime();
             RecordWriter<T> writer =
                     createWriter(
                             state.partition,
@@ -375,6 +594,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                             state.commitIncrement,
                             compactExecutor(),
                             state.deletionVectorsMaintainer);
+            long createWriterNanos = elapsedNanos(createWriterStartNanos);
             notifyNewWriter(writer);
             WriterContainer<T> writerContainer =
                     new WriterContainer<>(
@@ -382,7 +602,16 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                             state.totalBuckets,
                             state.indexMaintainer,
                             state.deletionVectorsMaintainer,
-                            state.baseSnapshotId);
+                            state.baseSnapshotId,
+                            createWriterNanos,
+                            0L,
+                            createWriterNanos,
+                            0L,
+                            0L,
+                            state.dataFiles.size(),
+                            fileSize(new ArrayList<>(state.dataFiles)),
+                            rowCount(new ArrayList<>(state.dataFiles)));
+            logWriterInitialized(state.partition, state.bucket, writerContainer, true);
             writerContainer.lastModifiedCommitIdentifier = state.lastModifiedCommitIdentifier;
             writers.computeIfAbsent(state.partition, k -> new HashMap<>())
                     .put(state.bucket, writerContainer);
@@ -413,23 +642,31 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     }
 
     public WriterContainer<T> createWriterContainer(BinaryRow partition, int bucket) {
+        long createContainerStartNanos = System.nanoTime();
         if (LOG.isDebugEnabled()) {
             LOG.debug("Creating writer for partition {}, bucket {}", partition, bucket);
         }
 
+        long forceSpillNanos = 0L;
         if (writerNumber() >= writerNumberMax) {
             try {
+                long forceSpillStartNanos = System.nanoTime();
                 forceBufferSpill();
+                forceSpillNanos = elapsedNanos(forceSpillStartNanos);
             } catch (Exception e) {
                 throw new RuntimeException("Error happens while force buffer spill", e);
             }
         }
 
         RestoreFiles restored = RestoreFiles.empty();
+        long restoreNanos = 0L;
         if (!ignorePreviousFiles) {
+            long restoreStartNanos = System.nanoTime();
             restored = scanExistingFileMetas(partition, bucket);
+            restoreNanos = elapsedNanos(restoreStartNanos);
         }
 
+        long maintainerStartNanos = System.nanoTime();
         DynamicBucketIndexMaintainer indexMaintainer =
                 dbMaintainerFactory == null
                         ? null
@@ -440,11 +677,13 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                         ? null
                         : dvMaintainerFactory.create(
                                 partition, bucket, restored.deleteVectorsIndex());
+        long maintainerNanos = elapsedNanos(maintainerStartNanos);
 
         List<DataFileMeta> restoreFiles = restored.dataFiles();
         if (restoreFiles == null) {
             restoreFiles = new ArrayList<>();
         }
+        long createWriterStartNanos = System.nanoTime();
         RecordWriter<T> writer =
                 createWriter(
                         partition.copy(),
@@ -454,15 +693,56 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                         null,
                         compactExecutor(),
                         dvMaintainer);
+        long createWriterNanos = elapsedNanos(createWriterStartNanos);
         notifyNewWriter(writer);
 
         Snapshot previousSnapshot = restored.snapshot();
-        return new WriterContainer<>(
-                writer,
-                firstNonNull(restored.totalBuckets(), numBuckets),
-                indexMaintainer,
-                dvMaintainer,
-                previousSnapshot == null ? null : previousSnapshot.id());
+        WriterContainer<T> writerContainer =
+                new WriterContainer<>(
+                        writer,
+                        firstNonNull(restored.totalBuckets(), numBuckets),
+                        indexMaintainer,
+                        dvMaintainer,
+                        previousSnapshot == null ? null : previousSnapshot.id(),
+                        elapsedNanos(createContainerStartNanos),
+                        restoreNanos,
+                        createWriterNanos,
+                        maintainerNanos,
+                        forceSpillNanos,
+                        restoreFiles.size(),
+                        fileSize(restoreFiles),
+                        rowCount(restoreFiles));
+        logWriterInitialized(partition, bucket, writerContainer, ignorePreviousFiles);
+        return writerContainer;
+    }
+
+    private void logMemoryObservation(String phase) {
+        long now = System.nanoTime();
+        if (lastMemoryLogNanos != 0 && now - lastMemoryLogNanos < TimeUnit.MINUTES.toNanos(1)) {
+            return;
+        }
+        lastMemoryLogNanos = now;
+        if (MEMORY_LOG.isInfoEnabled()) {
+            long restoredFilesAtCreation = 0;
+            for (Map<Integer, WriterContainer<T>> bucketWriters : writers.values()) {
+                for (WriterContainer<T> writer : bucketWriters.values()) {
+                    restoredFilesAtCreation += writer.restoredFileCount;
+                }
+            }
+            // Runs on the writer thread: do not inspect the mutable writer maps from a sampler.
+            MEMORY_LOG.info(
+                    "Writer memory observation: table={}, writeInstance={}, phase={}, "
+                            + "activePartitions={}, activeBucketWriters={}, "
+                            + "initialRestoredFilesForActiveWriters={}",
+                    tableName,
+                    System.identityHashCode(this),
+                    phase,
+                    writers.size(),
+                    writerNumber(),
+                    restoredFilesAtCreation);
+        }
+        FileSystemWriteRestore.logCacheStats();
+        MemoryDiagnostics.logJvmMemory("writer," + tableName + "," + phase);
     }
 
     private long writerNumber() {
@@ -488,20 +768,28 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
             totalBuckets = restoredTotalBuckets;
         }
         if (!ignoreNumBucketCheck && totalBuckets != numBuckets) {
-            String partInfo =
-                    partitionType.getFieldCount() > 0
-                            ? "partition "
-                                    + getPartitionComputer(
-                                                    partitionType,
-                                                    PARTITION_DEFAULT_NAME.defaultValue(),
-                                                    legacyPartitionName)
-                                            .generatePartValues(partition)
-                            : "table";
-            throw new RuntimeException(
-                    String.format(
-                            "Try to write %s with a new bucket num %d, but the previous bucket num is %d. "
-                                    + "Please switch to batch mode, and perform INSERT OVERWRITE to rescale current data layout first.",
-                            partInfo, numBuckets, totalBuckets));
+            if (partitionType.getFieldCount() > 0) {
+                // For partitioned tables, allow per-partition bucket counts.
+                // The partition's existing bucket count takes precedence over the
+                // table-level default. This supports rescale operations where different
+                // partitions may have different bucket counts.
+                LOG.info(
+                        "Partition {} uses {} buckets (table default: {}). "
+                                + "Accepting per-partition bucket count.",
+                        getPartitionComputer(
+                                        partitionType,
+                                        PARTITION_DEFAULT_NAME.defaultValue(),
+                                        legacyPartitionName)
+                                .generatePartValues(partition),
+                        totalBuckets,
+                        numBuckets);
+            } else {
+                throw new RuntimeException(
+                        String.format(
+                                "Try to write table with a new bucket num %d, but the previous bucket num is %d. "
+                                        + "Please switch to batch mode, and perform INSERT OVERWRITE to rescale current data layout first.",
+                                numBuckets, totalBuckets));
+            }
         }
         return restored;
     }
@@ -535,6 +823,132 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     // force buffer spill to avoid out of memory in batch mode
     protected void forceBufferSpill() throws Exception {}
 
+    private void logWriterInitialized(
+            BinaryRow partition,
+            int bucket,
+            WriterContainer<T> writerContainer,
+            boolean ignoredPreviousFiles) {
+        LOG.info(
+                "Paimon writer initialized: table={}, partition={}, bucket={}, totalBuckets={}, "
+                        + "baseSnapshotId={}, ignoredPreviousFiles={}, restoredFiles={}, restoredBytes={}, "
+                        + "restoredRows={}, initMs={}, restoreMs={}, createWriterMs={}, "
+                        + "maintainerMs={}, forceSpillMs={}",
+                tableName,
+                readablePartition(partition),
+                bucket,
+                writerContainer.totalBuckets,
+                writerContainer.baseSnapshotId,
+                ignoredPreviousFiles,
+                writerContainer.restoredFileCount,
+                writerContainer.restoredFileBytes,
+                writerContainer.restoredRowCount,
+                toMillis(writerContainer.createContainerNanos),
+                toMillis(writerContainer.restoreNanos),
+                toMillis(writerContainer.createWriterNanos),
+                toMillis(writerContainer.maintainerNanos),
+                toMillis(writerContainer.forceSpillNanos));
+    }
+
+    private void logWriterBucketStats(
+            String stage,
+            BinaryRow partition,
+            int bucket,
+            WriterContainer<T> writerContainer,
+            long stageNanos,
+            DataIncrement newFilesIncrement,
+            CompactIncrement compactIncrement,
+            boolean waitCompaction,
+            long commitIdentifier,
+            boolean emptyCommit) {
+        LOG.warn(
+                "Paimon writer bucket stats: stage={}, table={}, partition={}, bucket={}, "
+                        + "totalBuckets={}, baseSnapshotId={}, commitIdentifier={}, waitCompaction={}, "
+                        + "emptyCommit={}, recordsWritten={}, writeMs={}, avgWriteMicros={}, "
+                        + "maxWriteMs={}, compactCalls={}, compactMs={}, prepareCommitCalls={}, "
+                        + "prepareCommitMs={}, lastPrepareCommitMs={}, dynamicBucketNotifyMs={}, "
+                        + "initMs={}, restoreMs={}, createWriterMs={}, maintainerMs={}, forceSpillMs={}, "
+                        + "restoredFiles={}, restoredBytes={}, restoredRows={}, newFiles={}, newBytes={}, "
+                        + "newRows={}, deletedFiles={}, deletedBytes={}, compactBeforeFiles={}, "
+                        + "compactBeforeBytes={}, compactAfterFiles={}, compactAfterBytes={}, "
+                        + "changelogFiles={}, changelogBytes={}",
+                stage,
+                tableName,
+                readablePartition(partition),
+                bucket,
+                writerContainer.totalBuckets,
+                writerContainer.baseSnapshotId,
+                commitIdentifier,
+                waitCompaction,
+                emptyCommit,
+                writerContainer.recordsWritten,
+                toMillis(writerContainer.writeNanos),
+                writerContainer.recordsWritten == 0
+                        ? 0
+                        : writerContainer.writeNanos / writerContainer.recordsWritten / 1_000,
+                toMillis(writerContainer.maxWriteNanos),
+                writerContainer.compactCalls,
+                toMillis(writerContainer.compactNanos),
+                writerContainer.prepareCommitCalls,
+                toMillis(writerContainer.prepareCommitNanos),
+                toMillis(stageNanos),
+                toMillis(writerContainer.dynamicBucketNotifyNanos),
+                toMillis(writerContainer.createContainerNanos),
+                toMillis(writerContainer.restoreNanos),
+                toMillis(writerContainer.createWriterNanos),
+                toMillis(writerContainer.maintainerNanos),
+                toMillis(writerContainer.forceSpillNanos),
+                writerContainer.restoredFileCount,
+                writerContainer.restoredFileBytes,
+                writerContainer.restoredRowCount,
+                newFilesIncrement.newFiles().size(),
+                fileSize(newFilesIncrement.newFiles()),
+                rowCount(newFilesIncrement.newFiles()),
+                newFilesIncrement.deletedFiles().size(),
+                fileSize(newFilesIncrement.deletedFiles()),
+                compactIncrement.compactBefore().size(),
+                fileSize(compactIncrement.compactBefore()),
+                compactIncrement.compactAfter().size(),
+                fileSize(compactIncrement.compactAfter()),
+                newFilesIncrement.changelogFiles().size()
+                        + compactIncrement.changelogFiles().size(),
+                fileSize(newFilesIncrement.changelogFiles())
+                        + fileSize(compactIncrement.changelogFiles()));
+    }
+
+    protected String readablePartition(BinaryRow partition) {
+        if (partitionType.getFieldCount() == 0) {
+            return "<unpartitioned>";
+        }
+        return getPartitionComputer(
+                        partitionType, PARTITION_DEFAULT_NAME.defaultValue(), legacyPartitionName)
+                .generatePartValues(partition)
+                .toString();
+    }
+
+    private static long elapsedNanos(long startNanos) {
+        return System.nanoTime() - startNanos;
+    }
+
+    private static long toMillis(long nanos) {
+        return nanos / 1_000_000;
+    }
+
+    private static long fileSize(List<DataFileMeta> files) {
+        long fileSize = 0L;
+        for (DataFileMeta file : files) {
+            fileSize += file.fileSize();
+        }
+        return fileSize;
+    }
+
+    private static long rowCount(List<DataFileMeta> files) {
+        long rowCount = 0L;
+        for (DataFileMeta file : files) {
+            rowCount += file.rowCount();
+        }
+        return rowCount;
+    }
+
     /**
      * {@link RecordWriter} with the snapshot id it is created upon and the identifier of its last
      * modified commit.
@@ -547,13 +961,37 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
         @Nullable public final BucketedDvMaintainer deletionVectorsMaintainer;
         protected final long baseSnapshotId;
         protected long lastModifiedCommitIdentifier;
+        private final long createContainerNanos;
+        private final long restoreNanos;
+        private final long createWriterNanos;
+        private final long maintainerNanos;
+        private final long forceSpillNanos;
+        private final int restoredFileCount;
+        private final long restoredFileBytes;
+        private final long restoredRowCount;
+        private long recordsWritten;
+        private long writeNanos;
+        private long maxWriteNanos;
+        private long compactCalls;
+        private long compactNanos;
+        private long prepareCommitCalls;
+        private long prepareCommitNanos;
+        private long dynamicBucketNotifyNanos;
 
         protected WriterContainer(
                 RecordWriter<T> writer,
                 int totalBuckets,
                 @Nullable DynamicBucketIndexMaintainer dynamicBucketMaintainer,
                 @Nullable BucketedDvMaintainer deletionVectorsMaintainer,
-                Long baseSnapshotId) {
+                Long baseSnapshotId,
+                long createContainerNanos,
+                long restoreNanos,
+                long createWriterNanos,
+                long maintainerNanos,
+                long forceSpillNanos,
+                int restoredFileCount,
+                long restoredFileBytes,
+                long restoredRowCount) {
             this.writer = writer;
             this.totalBuckets = totalBuckets;
             this.dynamicBucketMaintainer = dynamicBucketMaintainer;
@@ -561,6 +999,34 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
             this.baseSnapshotId =
                     baseSnapshotId == null ? Snapshot.FIRST_SNAPSHOT_ID - 1 : baseSnapshotId;
             this.lastModifiedCommitIdentifier = Long.MIN_VALUE;
+            this.createContainerNanos = createContainerNanos;
+            this.restoreNanos = restoreNanos;
+            this.createWriterNanos = createWriterNanos;
+            this.maintainerNanos = maintainerNanos;
+            this.forceSpillNanos = forceSpillNanos;
+            this.restoredFileCount = restoredFileCount;
+            this.restoredFileBytes = restoredFileBytes;
+            this.restoredRowCount = restoredRowCount;
+        }
+
+        private void recordWrite(long writeNanos) {
+            recordsWritten++;
+            this.writeNanos += writeNanos;
+            this.maxWriteNanos = Math.max(this.maxWriteNanos, writeNanos);
+        }
+
+        private void recordCompact(long compactNanos) {
+            compactCalls++;
+            this.compactNanos += compactNanos;
+        }
+
+        private void recordPrepareCommit(long prepareCommitNanos) {
+            prepareCommitCalls++;
+            this.prepareCommitNanos += prepareCommitNanos;
+        }
+
+        private void recordDynamicBucketNotify(long notifyNanos) {
+            dynamicBucketNotifyNanos += notifyNanos;
         }
     }
 
