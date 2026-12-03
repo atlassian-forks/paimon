@@ -40,6 +40,7 @@ import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CommitIncrement;
 import org.apache.paimon.utils.FieldsComparator;
+import org.apache.paimon.utils.IoWaitObserver;
 import org.apache.paimon.utils.RecordWriter;
 
 import org.slf4j.Logger;
@@ -55,6 +56,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.stream.Collectors;
 
 /** A {@link RecordWriter} to write records and generate {@link CompactIncrement}. */
@@ -259,8 +264,38 @@ public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
 
     private void flushWriteBuffer(boolean waitForLatestCompaction, boolean forcedFullCompaction)
             throws Exception {
+        startFlush(waitForLatestCompaction, forcedFullCompaction, null, IoWaitObserver.NOOP)
+                .finish();
+    }
+
+    /**
+     * First half of a flush: turns the records in the write buffer into data files.
+     *
+     * <p>Writing a flush has two steps:
+     *
+     * <ol>
+     *   <li><b>Encode</b>: convert the buffered records into file bytes. This is CPU work and
+     *       always runs on the calling thread, because the buffer's memory cannot be shared between
+     *       threads.
+     *   <li><b>Close</b>: finish the file, for example wait until the upload to S3 is complete.
+     *       This is mostly waiting. It runs on the calling thread, or on {@code closeExecutor} if
+     *       one is given, so that the waits of many buckets can overlap.
+     * </ol>
+     *
+     * <p>The returned {@link PendingFlush} must be finished by the calling thread. Until then the
+     * new files are not registered, so nothing is lost or committed twice.
+     */
+    private PendingFlush startFlush(
+            boolean waitForLatestCompaction,
+            boolean forcedFullCompaction,
+            @Nullable Executor closeExecutor,
+            IoWaitObserver ioWaitObserver)
+            throws Exception {
         long flushStartNanos = System.nanoTime();
         int bufferSize = writeBuffer.size();
+        RollingFileWriter<KeyValue, DataFileMeta> changelogWriter = null;
+        RollingFileWriter<KeyValue, DataFileMeta> dataWriter = null;
+        CompletableFuture<long[]> closeFuture = null;
         if (bufferSize > 0) {
             flushCalls++;
             flushRecords += bufferSize;
@@ -269,13 +304,13 @@ public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
                 waitForLatestCompaction = true;
             }
 
-            final RollingFileWriter<KeyValue, DataFileMeta> changelogWriter =
+            changelogWriter =
                     changelogProducer == ChangelogProducer.INPUT
                             ? writerFactory.createRollingChangelogFileWriter(0)
                             : null;
-            final RollingFileWriter<KeyValue, DataFileMeta> dataWriter =
-                    writerFactory.createRollingMergeTreeFileWriter(0, FileSource.APPEND);
+            dataWriter = writerFactory.createRollingMergeTreeFileWriter(0, FileSource.APPEND);
 
+            boolean written = false;
             try {
                 long forEachStartNanos = System.nanoTime();
                 writeBuffer.forEach(
@@ -284,48 +319,206 @@ public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
                         changelogWriter == null ? null : changelogWriter::write,
                         dataWriter::write);
                 forEachNanos += elapsedNanos(forEachStartNanos);
+                written = true;
             } finally {
                 long clearStartNanos = System.nanoTime();
                 writeBuffer.clear();
                 clearNanos += elapsedNanos(clearStartNanos);
-                if (changelogWriter != null) {
-                    long changelogCloseStartNanos = System.nanoTime();
-                    changelogWriter.close();
-                    changelogCloseNanos += elapsedNanos(changelogCloseStartNanos);
+                if (!written || closeExecutor == null) {
+                    // Close on this thread. This also covers a failed encode, so the half-written
+                    // file is cleaned up instead of staying open.
+                    ioWaitObserver.waitStarted();
+                    long[] closeNanos;
+                    try {
+                        closeNanos = closeWriters(changelogWriter, dataWriter);
+                    } finally {
+                        ioWaitObserver.waitEnded();
+                    }
+                    changelogCloseNanos += closeNanos[0];
+                    dataCloseNanos += closeNanos[1];
                 }
-                long dataCloseStartNanos = System.nanoTime();
-                dataWriter.close();
-                dataCloseNanos += elapsedNanos(dataCloseStartNanos);
             }
 
-            long collectResultsStartNanos = System.nanoTime();
+            if (closeExecutor != null) {
+                closeFuture = new CompletableFuture<>();
+                final RollingFileWriter<KeyValue, DataFileMeta> toCloseChangelog = changelogWriter;
+                final RollingFileWriter<KeyValue, DataFileMeta> toCloseData = dataWriter;
+                final CompletableFuture<long[]> future = closeFuture;
+                Runnable closeTask =
+                        () -> {
+                            try {
+                                future.complete(closeWriters(toCloseChangelog, toCloseData));
+                            } catch (Throwable t) {
+                                future.completeExceptionally(t);
+                            }
+                        };
+                try {
+                    closeExecutor.execute(closeTask);
+                } catch (RejectedExecutionException e) {
+                    // The pool is shut down, so no thread can take the task. Close the files on
+                    // this thread instead, so they are never left open and the data is written.
+                    closeTask.run();
+                } catch (Throwable t) {
+                    // Any other failure, most importantly an interrupt (the task is being
+                    // cancelled) while waiting for a free thread. Do not wait for I/O again here.
+                    // Abort the writers instead, which closes them and deletes the partial files.
+                    if (changelogWriter != null) {
+                        changelogWriter.abort();
+                    }
+                    dataWriter.abort();
+                    throw t;
+                }
+            }
+        }
+        return new PendingFlush(
+                elapsedNanos(flushStartNanos),
+                bufferSize > 0,
+                waitForLatestCompaction,
+                forcedFullCompaction,
+                changelogWriter,
+                dataWriter,
+                closeFuture,
+                ioWaitObserver);
+    }
+
+    /**
+     * Closes the changelog and the data writer. The data writer is closed even if closing the
+     * changelog writer fails. Returns the time spent as {changelog, data}, in nanoseconds.
+     */
+    private static long[] closeWriters(
+            @Nullable RollingFileWriter<KeyValue, DataFileMeta> changelogWriter,
+            RollingFileWriter<KeyValue, DataFileMeta> dataWriter)
+            throws Exception {
+        long[] nanos = new long[2];
+        try {
             if (changelogWriter != null) {
-                newFilesChangelog.addAll(changelogWriter.result());
+                long changelogCloseStartNanos = System.nanoTime();
+                changelogWriter.close();
+                nanos[0] = elapsedNanos(changelogCloseStartNanos);
             }
+        } finally {
+            long dataCloseStartNanos = System.nanoTime();
+            dataWriter.close();
+            nanos[1] = elapsedNanos(dataCloseStartNanos);
+        }
+        return nanos;
+    }
 
-            for (DataFileMeta fileMeta : dataWriter.result()) {
-                newFiles.add(fileMeta);
-                compactManager.addNewFile(fileMeta);
-            }
-            collectResultsNanos += elapsedNanos(collectResultsStartNanos);
+    /**
+     * A flush that has been started but not finished. Its files may still be closing on another
+     * thread. {@link #finish()} waits for them and only then registers them with this writer.
+     */
+    private class PendingFlush {
+
+        private final long startPhaseNanos;
+        private final boolean hasData;
+        private final boolean waitForLatestCompaction;
+        private final boolean forcedFullCompaction;
+        @Nullable private final RollingFileWriter<KeyValue, DataFileMeta> changelogWriter;
+        @Nullable private final RollingFileWriter<KeyValue, DataFileMeta> dataWriter;
+        @Nullable private final CompletableFuture<long[]> closeFuture;
+        private final IoWaitObserver ioWaitObserver;
+
+        private PendingFlush(
+                long startPhaseNanos,
+                boolean hasData,
+                boolean waitForLatestCompaction,
+                boolean forcedFullCompaction,
+                @Nullable RollingFileWriter<KeyValue, DataFileMeta> changelogWriter,
+                @Nullable RollingFileWriter<KeyValue, DataFileMeta> dataWriter,
+                @Nullable CompletableFuture<long[]> closeFuture,
+                IoWaitObserver ioWaitObserver) {
+            this.ioWaitObserver = ioWaitObserver;
+            this.startPhaseNanos = startPhaseNanos;
+            this.hasData = hasData;
+            this.waitForLatestCompaction = waitForLatestCompaction;
+            this.forcedFullCompaction = forcedFullCompaction;
+            this.changelogWriter = changelogWriter;
+            this.dataWriter = dataWriter;
+            this.closeFuture = closeFuture;
         }
 
-        long syncStartNanos = System.nanoTime();
-        trySyncLatestCompaction(waitForLatestCompaction);
-        syncLatestCompactionNanos += elapsedNanos(syncStartNanos);
-        long triggerCompactionStartNanos = System.nanoTime();
-        compactManager.triggerCompaction(forcedFullCompaction);
-        triggerCompactionNanos += elapsedNanos(triggerCompactionStartNanos);
-        long flushNanos = elapsedNanos(flushStartNanos);
-        this.flushNanos += flushNanos;
-        this.maxFlushNanos = Math.max(this.maxFlushNanos, flushNanos);
+        private void finish() throws Exception {
+            long finishStartNanos = System.nanoTime();
+            if (hasData) {
+                if (closeFuture != null) {
+                    long[] closeNanos;
+                    ioWaitObserver.waitStarted();
+                    try {
+                        closeNanos = awaitClose(closeFuture);
+                    } finally {
+                        ioWaitObserver.waitEnded();
+                    }
+                    changelogCloseNanos += closeNanos[0];
+                    dataCloseNanos += closeNanos[1];
+                }
+
+                long collectResultsStartNanos = System.nanoTime();
+                if (changelogWriter != null) {
+                    newFilesChangelog.addAll(changelogWriter.result());
+                }
+
+                for (DataFileMeta fileMeta : dataWriter.result()) {
+                    newFiles.add(fileMeta);
+                    compactManager.addNewFile(fileMeta);
+                }
+                collectResultsNanos += elapsedNanos(collectResultsStartNanos);
+            }
+
+            long syncStartNanos = System.nanoTime();
+            trySyncLatestCompaction(waitForLatestCompaction);
+            syncLatestCompactionNanos += elapsedNanos(syncStartNanos);
+            long triggerCompactionStartNanos = System.nanoTime();
+            compactManager.triggerCompaction(forcedFullCompaction);
+            triggerCompactionNanos += elapsedNanos(triggerCompactionStartNanos);
+            // Only the time spent in start and in finish is counted. The time in between, while
+            // other buckets were being flushed, belongs to them. Without an executor, start and
+            // finish run back to back, so the result is the same as before.
+            long flushNanos = startPhaseNanos + elapsedNanos(finishStartNanos);
+            MergeTreeWriter.this.flushNanos += flushNanos;
+            MergeTreeWriter.this.maxFlushNanos =
+                    Math.max(MergeTreeWriter.this.maxFlushNanos, flushNanos);
+        }
+    }
+
+    private static long[] awaitClose(CompletableFuture<long[]> closeFuture) throws Exception {
+        try {
+            return closeFuture.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw e;
+        }
     }
 
     @Override
     public CommitIncrement prepareCommit(boolean waitCompaction) throws Exception {
-        long prepareCommitStartNanos = System.nanoTime();
+        return beginPrepareCommit(waitCompaction, null, IoWaitObserver.NOOP).finish();
+    }
+
+    @Override
+    public PendingCommit beginPrepareCommit(
+            boolean waitCompaction, @Nullable Executor closeExecutor, IoWaitObserver ioWaitObserver)
+            throws Exception {
+        long beginStartNanos = System.nanoTime();
         flushTriggeredByPrepareCommitCalls++;
-        flushWriteBuffer(waitCompaction, false);
+        PendingFlush flush = startFlush(waitCompaction, false, closeExecutor, ioWaitObserver);
+        long beginNanos = elapsedNanos(beginStartNanos);
+        return () -> finishPrepareCommit(flush, waitCompaction, beginNanos);
+    }
+
+    private CommitIncrement finishPrepareCommit(
+            PendingFlush flush, boolean waitCompaction, long beginNanos) throws Exception {
+        long finishStartNanos = System.nanoTime();
+        flush.finish();
         if (commitForceCompact) {
             waitCompaction = true;
         }
@@ -342,7 +535,7 @@ public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
         syncLatestCompactionNanos += elapsedNanos(syncStartNanos);
         CommitIncrement increment = drainIncrement();
         prepareCommitCalls++;
-        prepareCommitNanos += elapsedNanos(prepareCommitStartNanos);
+        prepareCommitNanos += beginNanos + elapsedNanos(finishStartNanos);
         logInternalStats(waitCompaction, increment);
         return increment;
     }
@@ -361,7 +554,7 @@ public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
     private void logInternalStats(boolean waitCompaction, CommitIncrement increment) {
         DataIncrement newFilesIncrement = increment.newFilesIncrement();
         CompactIncrement compactIncrement = increment.compactIncrement();
-        LOG.info(
+        LOG.warn(
                 "Paimon merge tree writer stats: {}, writeBufferType={}, recordsWritten={}, putMs={}, "
                         + "flushCalls={}, flushByWrite={}, flushByMemory={}, flushByCompact={}, "
                         + "flushByPrepareCommit={}, flushRecords={}, maxFlushRecords={}, flushMs={}, "

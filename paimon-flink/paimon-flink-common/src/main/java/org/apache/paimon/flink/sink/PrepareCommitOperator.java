@@ -25,6 +25,7 @@ import org.apache.paimon.memory.HeapMemorySegmentPool;
 import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.memory.MemorySegmentPool;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.utils.IoWaitObserver;
 
 import org.apache.flink.runtime.memory.MemoryManager;
 import org.apache.flink.runtime.metrics.TimerGauge;
@@ -47,6 +48,7 @@ import java.io.IOException;
 import java.util.List;
 
 import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_REPORT_IO_WAIT_AS_IDLE;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY;
 import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_USE_MANAGED_MEMORY;
 import static org.apache.paimon.flink.utils.ManagedMemoryUtils.computeManagedMemory;
 
@@ -79,7 +81,9 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
             Output<StreamRecord<OUT>> output) {
         super.setup(containingTask, config, output);
 
-        if (options.get(SINK_REPORT_IO_WAIT_AS_IDLE)) {
+        // Either option needs Flink's idle timer. They are independent of each other.
+        if (options.get(SINK_REPORT_IO_WAIT_AS_IDLE)
+                || options.get(SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY)) {
             idleTimer =
                     containingTask
                             .getEnvironment()
@@ -139,12 +143,20 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
      * which the autoscaler would read as load. Only the flush is covered, not the emission of the
      * committables, because Flink accounts downstream back pressure separately. Note that the CPU
      * time spent in the flush is reported as idle as well.
+     *
+     * <p>This is the behavior of {@code sink.report-io-wait-as-idle} on its own. If {@code
+     * sink.report-io-wait-as-idle.file-close-only} is on, this method reports nothing. Then only
+     * the file-close waits that a writer reports through {@link #ioWaitObserver()} count as idle,
+     * and everything else stays busy, for every writer and operator.
      */
     private List<OUT> prepareCommitAsIdle(boolean waitCompaction, long checkpointId)
             throws IOException {
         // Only stop the timer if we started it, so that a measurement which is already running
         // (TimerGauge#markStart is a no-op then) is not cut short by our markEnd.
-        boolean ownsTimer = idleTimer != null && !idleTimer.isMeasuring();
+        boolean ownsTimer =
+                idleTimer != null
+                        && !options.get(SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY)
+                        && !idleTimer.isMeasuring();
         if (ownsTimer) {
             idleTimer.markStart();
         }
@@ -155,6 +167,46 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
                 idleTimer.markEnd();
             }
         }
+    }
+
+    /**
+     * Returns the observer the writer tells when it starts and stops waiting for file I/O. Each
+     * such wait is counted as idle time. This only happens if {@code
+     * sink.report-io-wait-as-idle.file-close-only} is on, whether or not {@code
+     * sink.report-io-wait-as-idle} is on. Otherwise it does nothing: either nothing is reported
+     * (the default), or {@link #prepareCommitAsIdle} counts the whole checkpoint preparation as
+     * idle.
+     *
+     * <p>Only the writers that call the observer report anything. A writer or operator that does
+     * not, such as the append-only writer or a standalone compaction operator, stays busy.
+     */
+    protected IoWaitObserver ioWaitObserver() {
+        if (idleTimer == null || !options.get(SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY)) {
+            return IoWaitObserver.NOOP;
+        }
+        final TimerGauge timer = idleTimer;
+        return new IoWaitObserver() {
+            // True if this observer started the timer, so only then it may stop it.
+            private boolean ownsTimer;
+
+            @Override
+            public void waitStarted() {
+                // If Flink's timer is already running, leave it alone so we do not end
+                // somebody else's measurement early (same reason as in prepareCommitAsIdle).
+                ownsTimer = !timer.isMeasuring();
+                if (ownsTimer) {
+                    timer.markStart();
+                }
+            }
+
+            @Override
+            public void waitEnded() {
+                if (ownsTimer) {
+                    timer.markEnd();
+                    ownsTimer = false;
+                }
+            }
+        };
     }
 
     protected abstract List<OUT> prepareCommit(boolean waitCompaction, long checkpointId)

@@ -20,6 +20,7 @@ package org.apache.paimon.flink.sink;
 
 import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.utils.IoWaitObserver;
 
 import org.apache.flink.runtime.metrics.TimerGauge;
 import org.apache.flink.streaming.api.operators.StreamOperator;
@@ -110,6 +111,98 @@ public class PrepareCommitOperatorIdleTimeTest {
         }
     }
 
+    @Test
+    public void testFileCloseOnlyDoesNotWrapWholeFlush() throws Exception {
+        try (Harness h = new Harness(true, true, FlushAction.SLEEP)) {
+            TimerGauge idle = h.idleTimer();
+
+            h.harness.prepareSnapshotPreBarrier(1L);
+
+            assertThat(h.operator().timerRunningDuringFlush).isFalse();
+            assertThat(idle.getAccumulatedCount()).isEqualTo(0);
+        }
+    }
+
+    @Test
+    public void testFileCloseOnlyObserverReportsOnlyTheWait() throws Exception {
+        try (Harness h = new Harness(true, true, FlushAction.SLEEP)) {
+            TimerGauge idle = h.idleTimer();
+            IoWaitObserver observer = h.operator().ioWaitObserver();
+
+            observer.waitStarted();
+            assertThat(idle.isMeasuring()).isTrue();
+            Thread.sleep(FLUSH_MILLIS);
+            observer.waitEnded();
+
+            assertThat(idle.isMeasuring()).isFalse();
+            assertThat(idle.getAccumulatedCount()).isGreaterThanOrEqualTo(FLUSH_MILLIS - 20);
+        }
+    }
+
+    @Test
+    public void testFileCloseOnlyObserverDoesNotStopAForeignMeasurement() throws Exception {
+        try (Harness h = new Harness(true, true, FlushAction.SLEEP)) {
+            TimerGauge idle = h.idleTimer();
+            IoWaitObserver observer = h.operator().ioWaitObserver();
+            idle.markStart();
+
+            observer.waitStarted();
+            observer.waitEnded();
+
+            assertThat(idle.isMeasuring()).isTrue();
+            idle.markEnd();
+        }
+    }
+
+    @Test
+    public void testObserverDoesNothingWithoutFileCloseOnly() throws Exception {
+        try (Harness h = new Harness(true, false, FlushAction.SLEEP)) {
+            TimerGauge idle = h.idleTimer();
+            IoWaitObserver observer = h.operator().ioWaitObserver();
+
+            observer.waitStarted();
+
+            assertThat(idle.isMeasuring()).isFalse();
+            observer.waitEnded();
+        }
+    }
+
+    @Test
+    public void testFileCloseOnlyWorksWithoutTheWholeFlushOption() throws Exception {
+        try (Harness h = new Harness(false, true, FlushAction.SLEEP)) {
+            TimerGauge idle = h.idleTimer();
+            IoWaitObserver observer = h.operator().ioWaitObserver();
+
+            // the whole flush is not idle ...
+            h.harness.prepareSnapshotPreBarrier(1L);
+            assertThat(h.operator().timerRunningDuringFlush).isFalse();
+            assertThat(idle.getAccumulatedCount()).isEqualTo(0);
+
+            // ... only the reported wait is
+            observer.waitStarted();
+            assertThat(idle.isMeasuring()).isTrue();
+            Thread.sleep(FLUSH_MILLIS);
+            observer.waitEnded();
+            assertThat(idle.isMeasuring()).isFalse();
+            assertThat(idle.getAccumulatedCount()).isGreaterThanOrEqualTo(FLUSH_MILLIS - 20);
+        }
+    }
+
+    @Test
+    public void testNothingIsIdleWhenBothOptionsAreOff() throws Exception {
+        try (Harness h = new Harness(false, false, FlushAction.SLEEP)) {
+            TimerGauge idle = h.idleTimer();
+            IoWaitObserver observer = h.operator().ioWaitObserver();
+
+            h.harness.prepareSnapshotPreBarrier(1L);
+            observer.waitStarted();
+            observer.waitEnded();
+
+            assertThat(h.operator().timerRunningDuringFlush).isFalse();
+            assertThat(idle.getAccumulatedCount()).isEqualTo(0);
+        }
+    }
+
     private enum FlushAction {
         SLEEP,
         THROW
@@ -182,8 +275,16 @@ public class PrepareCommitOperatorIdleTimeTest {
         final OneInputStreamOperatorTestHarness<String, String> harness;
 
         Harness(boolean reportIoWaitAsIdle, FlushAction action) throws Exception {
+            this(reportIoWaitAsIdle, false, action);
+        }
+
+        Harness(boolean reportIoWaitAsIdle, boolean fileCloseOnly, FlushAction action)
+                throws Exception {
             Options options = new Options();
             options.set(FlinkConnectorOptions.SINK_REPORT_IO_WAIT_AS_IDLE, reportIoWaitAsIdle);
+            options.set(
+                    FlinkConnectorOptions.SINK_REPORT_IO_WAIT_AS_IDLE_FILE_CLOSE_ONLY,
+                    fileCloseOnly);
             harness =
                     new OneInputStreamOperatorTestHarness<>(
                             new BlockingFlushFactory(options, action));

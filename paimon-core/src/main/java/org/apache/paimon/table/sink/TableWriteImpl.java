@@ -36,6 +36,7 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.IoWaitObserver;
 import org.apache.paimon.utils.Restorable;
 import org.apache.paimon.utils.RowKindFilter;
 
@@ -133,6 +134,11 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
 
     public TableWriteImpl<T> withCompactExecutor(ExecutorService compactExecutor) {
         write.withCompactExecutor(compactExecutor);
+        return this;
+    }
+
+    public TableWriteImpl<T> withIoWaitObserver(IoWaitObserver ioWaitObserver) {
+        write.withIoWaitObserver(ioWaitObserver);
         return this;
     }
 
