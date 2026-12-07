@@ -23,6 +23,7 @@ import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FileFormatFactory;
 import org.apache.paimon.format.FormatReadWriteTest;
 import org.apache.paimon.format.FormatWriter;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataTypes;
@@ -34,6 +35,7 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.assertj.core.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -86,6 +88,46 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
                     Assertions.assertThat(enabled == (filter != null)).isTrue();
                 }
             }
+        }
+    }
+
+    @Test
+    public void testPageSizeRowCheckOptions() throws Exception {
+        // Large binary values with a small row group size: with the default check bounds Parquet
+        // only measures the buffered size every >=100 rows, so many rows pile up in one row
+        // group. With check.min/max = 1 the size is measured after every row.
+        int defaultRowGroups = writeLargeRows(new Options());
+
+        Options perRowCheck = new Options();
+        perRowCheck.set("parquet.page.size.row.check.min", "1");
+        perRowCheck.set("parquet.page.size.row.check.max", "1");
+        int perRowCheckRowGroups = writeLargeRows(perRowCheck);
+
+        Assertions.assertThat(perRowCheckRowGroups).isGreaterThan(defaultRowGroups);
+        Assertions.assertThat(perRowCheckRowGroups).isGreaterThan(10);
+    }
+
+    private int writeLargeRows(Options options) throws Exception {
+        options.set("parquet.block.size", String.valueOf(4 * 1024 * 1024));
+        ParquetFileFormat format =
+                new ParquetFileFormat(new FileFormatFactory.FormatContext(options, 1024, 1024));
+        RowType rowType = DataTypes.ROW(DataTypes.INT().notNull(), DataTypes.BYTES());
+
+        byte[] value = new byte[1024 * 1024];
+        ThreadLocalRandom.current().nextBytes(value);
+
+        Path path = new Path(file.getParent(), "rows-" + options.hashCode() + ".parquet");
+        PositionOutputStream out = fileIO.newOutputStream(path, false);
+        FormatWriter writer = format.createWriterFactory(rowType).create(out, "uncompressed");
+        for (int i = 0; i < 200; i++) {
+            writer.addElement(GenericRow.of(i, value));
+        }
+        writer.close();
+        out.close();
+
+        try (ParquetFileReader reader =
+                ParquetUtil.getParquetReader(fileIO, path, fileIO.getFileSize(path))) {
+            return reader.getFooter().getBlocks().size();
         }
     }
 }
