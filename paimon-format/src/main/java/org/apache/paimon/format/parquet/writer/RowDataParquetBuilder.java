@@ -64,6 +64,19 @@ public class RowDataParquetBuilder implements ParquetBuilder<InternalRow> {
                                 conf.getInt(
                                         ParquetOutputFormat.PAGE_ROW_COUNT_LIMIT,
                                         ParquetProperties.DEFAULT_PAGE_ROW_COUNT_LIMIT))
+                        // Parquet only checks the buffered page/row-group size every N rows (N is
+                        // estimated and bounded by min/max). With very large binary values (for
+                        // example page bodies) the default bounds can let a single column buffer
+                        // grow past Integer.MAX_VALUE before the next check. Setting the bounds to
+                        // a small value forces a check after (almost) every row.
+                        .withMinRowCountForPageSizeCheck(
+                                conf.getInt(
+                                        ParquetOutputFormat.MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
+                                        ParquetProperties.DEFAULT_MINIMUM_RECORD_COUNT_FOR_CHECK))
+                        .withMaxRowCountForPageSizeCheck(
+                                conf.getInt(
+                                        ParquetOutputFormat.MAX_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
+                                        ParquetProperties.DEFAULT_MAXIMUM_RECORD_COUNT_FOR_CHECK))
                         .withDictionaryPageSize(
                                 conf.getInt(
                                         ParquetOutputFormat.DICTIONARY_PAGE_SIZE,
