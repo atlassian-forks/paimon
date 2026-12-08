@@ -29,11 +29,15 @@ import org.apache.parquet.hadoop.ParquetOutputFormat;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 
 /** A {@link ParquetBuilder} for {@link InternalRow}. */
 public class RowDataParquetBuilder implements ParquetBuilder<InternalRow> {
+
+    private static final Logger LOG = LoggerFactory.getLogger(RowDataParquetBuilder.class);
 
     private final RowType rowType;
     private final Configuration conf;
@@ -42,6 +46,32 @@ public class RowDataParquetBuilder implements ParquetBuilder<InternalRow> {
         this.rowType = rowType;
         this.conf = new Configuration(false);
         options.toMap().forEach(conf::set);
+        logPageSizeRowCheckOverride();
+    }
+
+    /**
+     * Logs the page-size row check bounds once per builder when they differ from Parquet's
+     * defaults, so job logs show that the {@code parquet.page.size.row.check.min/max} options
+     * reached the writer.
+     */
+    private void logPageSizeRowCheckOverride() {
+        int min =
+                conf.getInt(
+                        ParquetOutputFormat.MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
+                        ParquetProperties.DEFAULT_MINIMUM_RECORD_COUNT_FOR_CHECK);
+        int max =
+                conf.getInt(
+                        ParquetOutputFormat.MAX_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
+                        ParquetProperties.DEFAULT_MAXIMUM_RECORD_COUNT_FOR_CHECK);
+        if (min != ParquetProperties.DEFAULT_MINIMUM_RECORD_COUNT_FOR_CHECK
+                || max != ParquetProperties.DEFAULT_MAXIMUM_RECORD_COUNT_FOR_CHECK) {
+            LOG.info(
+                    "Parquet writer page size row check: {}={}, {}={}",
+                    ParquetOutputFormat.MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
+                    min,
+                    ParquetOutputFormat.MAX_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
+                    max);
+        }
     }
 
     @Override
