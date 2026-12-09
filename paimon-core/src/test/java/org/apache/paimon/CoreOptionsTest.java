@@ -28,6 +28,31 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class CoreOptionsTest {
 
     @Test
+    public void testCommitHistoryBoundAndStrictModeAreIndependent() {
+        Options conf = new Options();
+        CoreOptions options = new CoreOptions(conf);
+        assertThat(options.commitLastSafeSnapshot()).isEmpty();
+        assertThat(options.commitStrictModeEnabled()).isTrue();
+
+        conf.set(CoreOptions.COMMIT_STRICT_MODE_LAST_SAFE_SNAPSHOT, 2L);
+        assertThat(options.commitLastSafeSnapshot()).contains(2L);
+        assertThat(options.commitStrictModeLastSafeSnapshot()).contains(2L);
+        assertThat(options.commitStrictModeEnabled()).isTrue();
+
+        conf.set(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT, 3L);
+        conf.set(CoreOptions.COMMIT_STRICT_MODE_ENABLED, false);
+        assertThat(options.commitLastSafeSnapshot()).contains(3L);
+        assertThat(options.commitStrictModeLastSafeSnapshot()).contains(3L);
+        assertThat(options.commitStrictModeEnabled()).isFalse();
+
+        conf.remove(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key());
+        assertThat(options.commitLastSafeSnapshot()).contains(2L);
+        conf.remove(CoreOptions.COMMIT_STRICT_MODE_LAST_SAFE_SNAPSHOT.key());
+        assertThat(options.commitLastSafeSnapshot()).isEmpty();
+        assertThat(options.commitStrictModeEnabled()).isFalse();
+    }
+
+    @Test
     public void testDefaultStartupMode() {
         Options conf = new Options();
         assertThat(conf.get(CoreOptions.SCAN_MODE)).isEqualTo(CoreOptions.StartupMode.DEFAULT);

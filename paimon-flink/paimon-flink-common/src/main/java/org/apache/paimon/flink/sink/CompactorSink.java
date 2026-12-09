@@ -53,7 +53,7 @@ public class CompactorSink extends FlinkSink<RowData> {
 
     @Override
     protected Committer.Factory<Committable, ManifestCommittable> createCommitterFactory() {
-        return context -> new StoreCommitter(table, table.newCommit(context.commitUser()), context);
+        return this::createCompactionCommitter;
     }
 
     @Override

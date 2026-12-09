@@ -297,7 +297,9 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
                 options.commitTimeout(),
                 options.commitMinRetryWait(),
                 options.commitMaxRetryWait(),
-                options.commitStrictModeLastSafeSnapshot().orElse(null),
+                options.commitLastSafeSnapshot()
+                        .filter(ignored -> options.commitStrictModeEnabled())
+                        .orElse(null),
                 options.rowTrackingEnabled(),
                 !schema.primaryKeys().isEmpty(),
                 options.deletionVectorsEnabled(),

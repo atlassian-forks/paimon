@@ -53,7 +53,7 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -83,9 +83,15 @@ public class TableCommitTest {
     private static final Map<String, Set<Long>> commitCallbackResult = new ConcurrentHashMap<>();
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    public void testFilterCommittedBoundsSnapshotReadsAndPreservesRetry(boolean strictMode)
-            throws Exception {
+    @CsvSource({
+        "none,true",
+        "legacy,true",
+        "independent,true",
+        "independent,false",
+        "legacy,false"
+    })
+    public void testFilterCommittedBoundsSnapshotReadsAndPreservesRetry(
+            String boundOption, boolean strictMode) throws Exception {
         List<String> snapshotReads = new ArrayList<>();
         LocalFileIO fileIO =
                 new LocalFileIO() {
@@ -125,12 +131,17 @@ public class TableCommitTest {
             }
         }
 
-        if (strictMode) {
+        if (!boundOption.equals("none")) {
             table =
                     table.copy(
                             singletonMap(
-                                    CoreOptions.COMMIT_STRICT_MODE_LAST_SAFE_SNAPSHOT.key(), "2"));
+                                    boundOption.equals("legacy")
+                                            ? CoreOptions.COMMIT_STRICT_MODE_LAST_SAFE_SNAPSHOT
+                                                    .key()
+                                            : "commit.last-safe-snapshot",
+                                    "2"));
         }
+        table = table.copy(singletonMap("commit.strict-mode.enabled", String.valueOf(strictMode)));
         String commitUser = UUID.randomUUID().toString();
         ManifestCommittable committable = new ManifestCommittable(4L);
         try (TableWriteImpl<?> write = table.newWrite(commitUser)) {
@@ -143,9 +154,9 @@ public class TableCommitTest {
                     .containsExactly(committable);
             assertThat(snapshotReads)
                     .containsExactlyElementsOf(
-                            strictMode
-                                    ? Collections.singletonList("snapshot-3")
-                                    : Arrays.asList("snapshot-3", "snapshot-2", "snapshot-1"));
+                            boundOption.equals("none")
+                                    ? Arrays.asList("snapshot-3", "snapshot-2", "snapshot-1")
+                                    : Collections.singletonList("snapshot-3"));
 
             commit.commit(committable, true);
             // The conflict-check safe point advances after publication. Retry lookup must still

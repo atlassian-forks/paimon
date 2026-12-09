@@ -30,6 +30,8 @@ import org.apache.paimon.table.FileStoreTable;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.operators.SlotSharingGroup;
+import org.apache.flink.api.common.state.ListState;
+import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.api.java.typeutils.EitherTypeInfo;
 import org.apache.flink.configuration.ExecutionOptions;
@@ -46,11 +48,14 @@ import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedList;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 
+import static org.apache.paimon.CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT;
 import static org.apache.paimon.CoreOptions.createCommitUser;
 import static org.apache.paimon.flink.FlinkConnectorOptions.END_INPUT_WATERMARK;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PRECOMMIT_COMPACT;
@@ -67,6 +72,7 @@ import static org.apache.paimon.flink.FlinkConnectorOptions.generateCustomUid;
 import static org.apache.paimon.flink.utils.ManagedMemoryUtils.declareManagedMemory;
 import static org.apache.paimon.flink.utils.ParallelismUtils.forwardParallelism;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Abstract sink of paimon. */
 public abstract class FlinkSink<T> implements Serializable {
@@ -308,6 +314,50 @@ public abstract class FlinkSink<T> implements Serializable {
             StoreSinkWrite.Provider writeProvider, String commitUser);
 
     protected abstract Committer.Factory<Committable, ManifestCommittable> createCommitterFactory();
+
+    protected StoreCommitter createCompactionCommitter(Committer.Context context) {
+        FileStoreTable commitTable = table;
+        try {
+            ListState<Long> state =
+                    context.stateStore()
+                            .getUnionListState(
+                                    new ListStateDescriptor<>(
+                                            "compactor_last_safe_snapshot_state", Long.class));
+            Long originalBound = null;
+            for (Long bound : state.get()) {
+                checkState(
+                        originalBound == null || originalBound.equals(bound),
+                        "Compactor snapshot boundaries in restored state are not the same.");
+                originalBound = bound;
+            }
+
+            Optional<Long> configuredBound = table.coreOptions().commitLastSafeSnapshot();
+            if (!context.isRestored()) {
+                checkState(originalBound == null, "Expected fresh compactor snapshot state.");
+                originalBound = configuredBound.orElse(null);
+            } else {
+                checkState(
+                        !configuredBound.isPresent() || originalBound != null,
+                        "Cannot restore bounded compaction without its original snapshot boundary.");
+            }
+
+            // Keep the original bound even when lookup is temporarily unbounded on restore.
+            state.update(
+                    originalBound == null
+                            ? Collections.emptyList()
+                            : Collections.singletonList(originalBound));
+            if (configuredBound.isPresent()) {
+                commitTable =
+                        table.copy(
+                                Collections.singletonMap(
+                                        COMMIT_LAST_SAFE_SNAPSHOT.key(), originalBound.toString()));
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to initialize the compactor snapshot boundary.", e);
+        }
+        return new StoreCommitter(
+                commitTable, commitTable.newCommit(context.commitUser()), context);
+    }
 
     protected abstract CommittableStateManager<ManifestCommittable> createCommittableStateManager();
 
