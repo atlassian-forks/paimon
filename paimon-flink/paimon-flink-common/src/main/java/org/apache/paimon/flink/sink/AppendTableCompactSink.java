@@ -53,7 +53,7 @@ public class AppendTableCompactSink extends FlinkSink<AppendCompactTask> {
 
     @Override
     protected Committer.Factory<Committable, ManifestCommittable> createCommitterFactory() {
-        return context -> new StoreCommitter(table, table.newCommit(context.commitUser()), context);
+        return this::createCompactionCommitter;
     }
 
     @Override
